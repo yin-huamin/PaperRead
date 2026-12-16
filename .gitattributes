@@ -1,0 +1,10 @@
+# Windows batch files must keep their CRLF line endings even in ZIP downloads.
+*.bat -text
+*.cmd -text
+
+# POSIX shell scripts must keep LF.
+*.sh text eol=lf
+
+# Images are binary.
+*.png binary
+*.ico binary

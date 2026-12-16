@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PaperRead · 论文推文工作台</title>
+  <link rel="icon" href="/favicon.ico" type="image/svg+xml" />
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">P</div>
+    <div>
+      <div class="brand-name">PaperRead</div>
+      <div class="brand-sub">论文推文工作台</div>
+    </div>
+  </div>
+  <nav class="tabs" aria-label="主导航">
+    <button class="tab active" data-view="workbench" type="button">工作台</button>
+    <button class="tab" data-view="settings" type="button">设置</button>
+  </nav>
+  <div class="top-meta">
+    <span id="modelBadge" class="pill">deepseek-flash</span>
+    <span id="keyBadge" class="pill pill-warn">读取配置…</span>
+  </div>
+</header>
+
+<main>
+  <section id="view-workbench" class="view active">
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <span class="sidebar-title">处理记录</span>
+        <button id="newRunBtn" class="btn btn-ghost btn-sm" type="button">＋ 新文章</button>
+      </div>
+      <div id="runList" class="run-list"></div>
+      <div class="sidebar-foot">所有文件保存在本机 <code>data/</code>；不上传公众号。</div>
+    </aside>
+    <div class="main">
+      <section id="emptyState" class="empty-state">
+        <div class="card empty-card">
+          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="上传论文 PDF">
+            <div class="drop-badge">PDF</div>
+            <div class="drop-title">拖入论文 PDF，自动写成公众号推文</div>
+            <div class="drop-desc">点击选择文件，支持一次多选；本地解析图文，<b>deepseek-flash</b> 阅读全文并按你的 prompt 成稿</div>
+            <button id="pickFileBtn" class="btn btn-primary btn-lg" type="button">选择论文 PDF</button>
+            <div class="drop-foot">生成后先审阅编辑，再复制到公众号 · 不会自动发布</div>
+          </div>
+          <input id="fileInput" type="file" accept="application/pdf,.pdf" multiple hidden />
+        </div>
+      </section>
+
+      <section id="jobView" class="job-view" hidden>
+        <header class="job-head">
+          <div class="job-heading">
+            <div id="jobFilename" class="eyebrow"></div>
+            <h1 id="jobTitle"></h1>
+            <div class="job-meta">
+              <span id="jobStatus" class="status-chip"></span>
+              <span id="jobDuration" class="muted small"></span>
+            </div>
+          </div>
+          <div class="job-actions">
+            <button id="regenBtn" class="btn btn-ghost" type="button" hidden>重新生成</button>
+            <button id="downloadHtmlBtn" class="btn btn-ghost" type="button" hidden>下载 HTML</button>
+            <a id="downloadImagesBtn" class="btn btn-ghost" href="#" hidden>下载图片包</a>
+            <button id="copyWechatBtn" class="btn btn-primary" type="button" hidden>复制到公众号</button>
+          </div>
+        </header>
+
+        <div id="jobProgress" class="card progress-card" hidden>
+          <div class="progress-top">
+            <span id="progressMessage"></span>
+            <span id="progressPct" class="progress-pct">0%</span>
+          </div>
+          <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
+          <div id="progressSteps" class="progress-steps"></div>
+        </div>
+        <div id="jobError" class="alert alert-error" hidden></div>
+        <div id="jobWarnings" class="alert alert-warn" hidden></div>
+
+        <div id="workspace" class="workspace" hidden>
+          <div class="workspace-grid">
+            <section class="card pane editor-pane">
+              <div class="pane-head">
+                <h2>编辑正文</h2>
+                <span id="saveState" class="save-state"></span>
+              </div>
+              <details class="format-help">
+                <summary>格式提示</summary>
+                <p><code>## 栏目</code> · <code>**加粗**</code> · <code>==红色重点==</code> · <code>[[FIG:1|图注]]</code> 单独一行插图。修改会自动保存。</p>
+              </details>
+              <textarea id="editor" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+            </section>
+            <section class="card pane preview-pane">
+              <div class="pane-head">
+                <h2>公众号预览</h2>
+                <span class="hint small">复制时不带上方标题</span>
+              </div>
+              <div class="preview-scroll">
+                <article class="wechat-page">
+                  <h1 id="previewTitle" class="preview-title"></h1>
+                  <div id="previewBody" class="wechat-article"></div>
+                </article>
+              </div>
+            </section>
+          </div>
+
+          <div class="workspace-grid lower">
+            <section class="card pane figures-pane">
+              <div class="pane-head">
+                <h2>论文图片</h2>
+                <span id="figureCount" class="hint small"></span>
+              </div>
+              <div id="figureGrid" class="figure-grid"></div>
+              <div id="coverPanel" class="cover-panel" hidden>
+                <div class="cover-thumb-wrap">
+                  <img id="coverImg" class="cover-thumb" alt="公众号封面预览" />
+                </div>
+                <div class="cover-info">
+                  <h3>公众号封面</h3>
+                  <p id="coverInfo" class="hint small"></p>
+                  <div class="cover-controls">
+                    <select id="coverSource" class="select" aria-label="封面来源图片"></select>
+                    <button id="coverCropBtn" class="btn btn-ghost btn-sm" type="button">调整裁剪</button>
+                    <a id="downloadCoverBtn" class="btn btn-ghost btn-sm" href="#" download="封面.jpg">下载封面</a>
+                  </div>
+                  <p class="hint small">比例 2.35:1；默认取主图顶部区域，可换图或重新框选。</p>
+                </div>
+              </div>
+            </section>
+
+            <section class="card pane info-pane">
+              <div class="pane-head">
+                <h2>公众号字段</h2>
+                <span class="hint small">复制后手动填入后台</span>
+              </div>
+              <div class="meta-list">
+                <div class="meta-row"><div class="meta-label">标题</div><div class="meta-value" id="metaTitle"></div><button class="copy-btn" data-copy-meta="title" type="button">复制</button></div>
+                <div class="meta-row"><div class="meta-label">作者</div><div class="meta-value" id="metaAuthor"></div><button class="copy-btn" data-copy-meta="author" type="button">复制</button></div>
+                <div class="meta-row"><div class="meta-label">摘要</div><div class="meta-value" id="metaDigest"></div><button class="copy-btn" data-copy-meta="digest" type="button">复制</button></div>
+                <div class="meta-row"><div class="meta-label">原文链接</div><div class="meta-value" id="metaLink"></div><button class="copy-btn" data-copy-meta="original_url" type="button">复制</button></div>
+              </div>
+              <p class="hint small">摘要默认与标题一致（参考文章的做法）。正文末尾已带 AI 声明。</p>
+            </section>
+          </div>
+        </div>
+        <input id="figureReplaceInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" hidden />
+      </section>
+    </div>
+  </section>
+
+  <section id="view-settings" class="view">
+    <div class="settings-wrap">
+      <div class="page-head">
+        <h1>设置</h1>
+        <p class="muted">写作规则、模型和公众号署名。修改 Prompt 后，下一次生成生效。</p>
+      </div>
+
+      <section class="card settings-card">
+        <div class="pane-head">
+          <h2>写作 Prompt <span class="muted small">prompt.txt</span></h2>
+          <span id="promptState" class="save-state"></span>
+        </div>
+        <p class="hint">保存时写回项目根目录的 <code>prompt.txt</code>；旧版本自动备份到 <code>data/prompt_backups/</code>。技术格式约定单独维护，见页面底部。</p>
+        <textarea id="promptEditor" class="prompt-editor" spellcheck="false"></textarea>
+        <div class="row gap wrap">
+          <button id="savePromptBtn" class="btn btn-primary" type="button">保存 Prompt</button>
+          <button id="restorePromptBtn" class="btn btn-ghost" type="button">恢复初始 Prompt</button>
+        </div>
+      </section>
+
+      <section class="card settings-card">
+        <div class="pane-head">
+          <h2>模型与署名</h2>
+          <span id="settingsState" class="save-state"></span>
+        </div>
+        <div class="form-grid">
+          <label class="field"><span>作者署名</span><input id="setAuthor" type="text" maxlength="120" /></label>
+          <label class="field"><span>公众号名称</span><input id="setAccount" type="text" maxlength="120" /></label>
+          <label class="field"><span>模型</span><input id="setModel" type="text" maxlength="120" /></label>
+          <label class="field"><span>思考强度</span>
+            <select id="setEffort">
+              <option value="low">low（更快）</option>
+              <option value="high">high（默认）</option>
+              <option value="max">max（最稳）</option>
+            </select>
+          </label>
+        </div>
+        <label class="check"><input id="setThinking" type="checkbox" /> 开启思考模式（推荐）</label>
+        <div class="row gap wrap">
+          <button id="saveSettingsBtn" class="btn btn-primary" type="button">保存设置</button>
+          <span class="hint small" id="keyHint"></span>
+        </div>
+      </section>
+
+      <section class="card settings-card">
+        <div class="pane-head">
+          <h2>本地服务</h2>
+          <span class="hint small">桌面图标启动时后台运行，无控制台窗口</span>
+        </div>
+        <p class="hint">PaperRead 在本机后台运行；再次双击桌面图标只会重新打开这个页面，不会重复启动。需要完全退出时点下面的按钮（有论文正在生成时会拒绝退出）。</p>
+        <div class="row gap wrap">
+          <button id="shutdownBtn" class="btn btn-danger" type="button">退出 PaperRead 服务</button>
+          <span id="shutdownState" class="save-state"></span>
+        </div>
+      </section>
+
+      <section class="card settings-card">
+        <details>
+          <summary class="settings-summary">技术格式约定（工具只读，随请求附在 prompt 之后）</summary>
+          <pre id="contractView" class="contract-view"></pre>
+        </details>
+        <p class="hint small">API Key 只从项目目录 <code>.env</code> 的 <code>DEEPSEEK_API_KEY</code> 读取；页面不会显示或保存它。</p>
+      </section>
+    </div>
+  </section>
+</main>
+
+<div id="cropModal" class="modal" hidden>
+  <div class="modal-card crop-card">
+    <div class="modal-head">
+      <div><h3 id="cropTitle">重新裁剪</h3><p id="cropHint" class="hint small"></p></div>
+      <button class="icon-btn" type="button" data-close="cropModal" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body crop-body">
+      <div id="cropStage" class="crop-stage">
+        <img id="cropImg" alt="" draggable="false" />
+        <div id="cropBox" class="crop-box" hidden></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span id="cropInfo" class="hint small"></span>
+      <div class="row gap">
+        <button class="btn btn-ghost" type="button" data-close="cropModal">取消</button>
+        <button id="cropSaveBtn" class="btn btn-primary" type="button" disabled>应用裁剪</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="fallbackModal" class="modal" hidden>
+  <div class="modal-card fallback-card">
+    <div class="modal-head">
+      <div><h3>复制正文</h3><p class="hint small">浏览器没有允许直接写入剪贴板。下面已全选正文：按 <b>Ctrl+C</b>（Mac 为 ⌘+C）即可复制，然后关闭窗口。</p></div>
+      <button class="icon-btn" type="button" data-close="fallbackModal" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="fallbackContent" class="fallback-content" contenteditable="true"></div>
+    </div>
+    <div class="modal-foot">
+      <span class="hint small">如果焦点丢了，点“重新全选”再按 Ctrl+C。</span>
+      <div class="row gap">
+        <button id="fallbackSelectBtn" class="btn btn-ghost" type="button">重新全选</button>
+        <button class="btn btn-primary" type="button" data-close="fallbackModal">关闭</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" hidden></div>
+<script src="/assets/app.js"></script>
+</body>
+</html>

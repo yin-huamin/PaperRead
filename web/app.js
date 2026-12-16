@@ -1,0 +1,1143 @@
+'use strict';
+
+/* PaperRead local workbench — vanilla JS, no build step. */
+
+const $ = (id) => document.getElementById(id);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const enc = encodeURIComponent;
+
+const STATUS_LABELS = {
+  queued: '排队中',
+  parsing: '解析 PDF',
+  uploading: '上传论文',
+  generating: '模型撰写',
+  finalizing: '校验版式',
+  done: '已完成',
+  failed: '失败',
+};
+const ACTIVE = new Set(['queued', 'parsing', 'uploading', 'generating', 'finalizing']);
+const STEP_ORDER = ['queued', 'parsing', 'uploading', 'generating', 'finalizing', 'done'];
+const PROGRESS_STEPS = [
+  ['parsing', '解析 PDF'],
+  ['uploading', '上传论文'],
+  ['generating', '模型撰写'],
+  ['finalizing', '校验版式'],
+];
+
+const state = {
+  runs: [],
+  currentId: null,
+  job: null,
+  markdown: '',
+  meta: null,
+  renderWarnings: [],
+  dirty: false,
+  renderSeq: 0,
+  saveSeq: 0,
+  renderTimer: null,
+  saveTimer: null,
+  pollTimer: null,
+  polling: false,
+  settings: null,
+  health: null,
+  view: 'workbench',
+  pendingReplace: null,
+};
+let toastTimer = null;
+let crop = null;
+
+/* ------------------------------------------------------------------ utils */
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+function isActive(status) { return ACTIVE.has(status); }
+function statusLabel(status) { return STATUS_LABELS[status] || status || ''; }
+
+function fmtTime(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  const now = new Date();
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (d.toDateString() === now.toDateString()) return `今天 ${time}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${time}`;
+}
+
+function fmtDuration(seconds) {
+  const s = Number(seconds) || 0;
+  if (s < 60) return `${Math.round(s)} 秒`;
+  return `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒`;
+}
+
+function toast(message, type = 'info', duration = 3600) {
+  const el = $('toast');
+  el.textContent = message;
+  el.className = 'toast show' + (type === 'error' ? ' error' : '');
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.classList.remove('show');
+    setTimeout(() => { if (!el.classList.contains('show')) el.hidden = true; }, 240);
+  }, duration);
+}
+
+async function api(path, opts = {}) {
+  const init = { method: opts.method || 'GET', headers: { ...(opts.headers || {}) } };
+  const body = opts.body;
+  if (body !== undefined && body !== null) {
+    if (typeof body === 'string' || body instanceof Blob || body instanceof ArrayBuffer || body instanceof FormData) {
+      init.body = body;
+    } else {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+  }
+  const res = await fetch(path, init);
+  let data = null;
+  try { data = await res.json(); } catch (_) { /* non-JSON */ }
+  if (!res.ok) {
+    const err = new Error((data && data.error) || `请求失败（HTTP ${res.status}）`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+async function copyText(text, label = '内容') {
+  if (!text) { toast('没有可复制的内容', 'error'); return false; }
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`${label}已复制`);
+    return true;
+  } catch (_) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      if (ok) { toast(`${label}已复制`); return true; }
+    } catch (_) { /* fall through */ }
+    toast('复制失败，请手动选择后复制', 'error');
+    return false;
+  }
+}
+
+/* ---------------------------------------------------------------- badges */
+function updateBadges(data) {
+  const cfg = (data && data.settings) || data || {};
+  if (!cfg || !Object.keys(cfg).length) return;
+  const model = cfg.model || 'deepseek-flash';
+  const eff = cfg.thinking === false ? '思考关' : (cfg.reasoning_effort || 'high');
+  $('modelBadge').textContent = `${model} · ${eff}`;
+  const keyOk = !!cfg.api_key_configured;
+  const kb = $('keyBadge');
+  kb.textContent = keyOk ? 'API Key 已配置' : '未配置 API Key';
+  kb.className = 'pill ' + (keyOk ? 'pill-ok' : 'pill-warn');
+  if (state.view === 'settings') {
+    $('keyHint').textContent = keyOk
+      ? 'DeepSeek API Key 已配置（来自 .env）'
+      : '未配置：请在项目根目录 .env 中设置 DEEPSEEK_API_KEY 并重启';
+  }
+}
+
+async function refreshHealth() {
+  try {
+    const h = await api('/api/health');
+    state.health = h;
+    updateBadges(h);
+  } catch (e) {
+    $('keyBadge').textContent = '服务未连接';
+    $('keyBadge').className = 'pill pill-err';
+  }
+}
+
+/* ----------------------------------------------------------------- views */
+function setView(view) {
+  state.view = view;
+  $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+  $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
+  try {
+    history.replaceState(null, '', view === 'settings' ? '#settings' : '#workbench');
+  } catch (_) { /* ignore */ }
+  if (view === 'settings') loadSettings();
+  window.scrollTo({ top: 0 });
+}
+
+/* -------------------------------------------------------------- run list */
+function renderRunList() {
+  const container = $('runList');
+  if (!state.runs.length) {
+    container.innerHTML = '<div class="run-empty">还没有记录。把第一篇 PDF 拖进来，或点右上角“新文章”。</div>';
+    return;
+  }
+  container.innerHTML = state.runs.map((r) => {
+    const title = r.title || r.filename || '未命名';
+    const active = r.id === state.currentId ? ' active' : '';
+    return `<button class="run-item${active}" type="button" data-run-id="${escapeHtml(r.id)}">
+      <span class="run-dot status-${escapeHtml(r.status || '')}"></span>
+      <span class="run-text">
+        <span class="run-name">${escapeHtml(title)}</span>
+        <span class="run-sub">${escapeHtml(r.filename || '')} · ${escapeHtml(fmtTime(r.created_at))}</span>
+      </span>
+      <span class="run-status">${escapeHtml(statusLabel(r.status))}</span>
+    </button>`;
+  }).join('');
+}
+
+async function refreshRuns() {
+  try {
+    const data = await api('/api/runs');
+    state.runs = data.runs || [];
+    renderRunList();
+  } catch (e) {
+    // polling errors are transient; don't spam the user
+    console.warn('refreshRuns failed', e);
+  }
+}
+
+/* ---------------------------------------------------------------- chrome */
+function renderSteps(status) {
+  const cur = STEP_ORDER.indexOf(status);
+  $('progressSteps').innerHTML = PROGRESS_STEPS.map(([st, label]) => {
+    const idx = STEP_ORDER.indexOf(st);
+    const cls = cur > idx ? 'done' : (cur === idx ? 'active' : '');
+    return `<span class="pstep ${cls}">${label}</span>`;
+  }).join('');
+}
+
+function updateWarnings() {
+  const job = state.job;
+  const all = [];
+  const add = (x) => { if (x && !all.includes(x)) all.push(x); };
+  if (job) (job.warnings || []).forEach(add);
+  if (job && job.status === 'done') (state.renderWarnings || []).forEach(add);
+  const box = $('jobWarnings');
+  if (!all.length) {
+    box.hidden = true;
+    box.innerHTML = '';
+    return;
+  }
+  box.hidden = false;
+  box.innerHTML = '<strong>需要留意</strong><ul>' + all.map((w) => `<li>${escapeHtml(w)}</li>`).join('') + '</ul>';
+}
+
+function updateChrome() {
+  const job = state.job;
+  if (!job) return;
+  $('emptyState').hidden = true;
+  $('jobView').hidden = false;
+
+  $('jobFilename').textContent = job.filename || '';
+  $('jobTitle').textContent = job.title || (job.status === 'done' ? '（未命名文章）' : '正在生成…');
+  const chip = $('jobStatus');
+  chip.textContent = statusLabel(job.status);
+  chip.className = 'status-chip status-' + (job.status || '');
+  $('jobDuration').textContent = job.duration_s != null ? `用时 ${fmtDuration(job.duration_s)}` : '';
+
+  const active = isActive(job.status);
+  $('jobProgress').hidden = !active;
+  if (active) {
+    const pct = Math.max(0, Math.min(100, Number(job.progress) || 0));
+    $('progressMessage').textContent = job.message || '处理中…';
+    $('progressPct').textContent = `${pct}%`;
+    $('progressFill').style.width = `${pct}%`;
+    renderSteps(job.status);
+  }
+
+  const failed = job.status === 'failed';
+  $('jobError').hidden = !failed;
+  if (failed) {
+    $('jobError').innerHTML = '<strong>生成失败</strong>' + escapeHtml(job.error || '未知错误');
+  }
+
+  const done = job.status === 'done';
+  $('copyWechatBtn').hidden = !done;
+  $('downloadHtmlBtn').hidden = !done;
+  $('downloadImagesBtn').hidden = !done;
+  $('regenBtn').hidden = !(done || failed);
+  $('regenBtn').disabled = false;
+  $('workspace').hidden = !done;
+  updateWarnings();
+}
+
+function updateMetaPanel() {
+  const meta = state.meta || {};
+  $('metaTitle').textContent = meta.title || '—';
+  $('metaAuthor').textContent = meta.author || '—';
+  $('metaDigest').textContent = meta.digest || '—';
+  $('metaLink').textContent = meta.original_url || '—';
+}
+
+function updateUsedBadges() {
+  const used = new Set((state.meta && state.meta.used_figures) || []);
+  $$('#figureGrid .figure-card').forEach((card) => {
+    const n = Number(card.dataset.fig);
+    const flag = card.querySelector('.used-flag');
+    if (!flag) return;
+    const isUsed = used.has(n);
+    flag.textContent = isUsed ? '正文已使用' : '正文未使用';
+    flag.classList.toggle('unused', !isUsed);
+  });
+}
+
+/* -------------------------------------------------------------- workspace */
+function enterWorkspace() {
+  clearTimeout(state.renderTimer);
+  clearTimeout(state.saveTimer);
+  state.renderSeq += 1;
+  state.saveSeq += 1;
+  state.renderWarnings = [];
+  state.meta = null;
+  state.dirty = false;
+  $('editor').value = state.markdown || '';
+  $('saveState').textContent = '';
+  $('downloadImagesBtn').href = `/api/runs/${enc(state.currentId)}/images.zip`;
+  renderFigurePanel();
+  renderCoverPanel();
+  updateMetaPanel();
+  updateChrome();
+  scheduleRender(true);
+}
+
+function renderFigurePanel() {
+  const job = state.job;
+  const grid = $('figureGrid');
+  const figs = (job && job.figures) || [];
+  if (!figs.length) {
+    grid.innerHTML = '<div class="figures-empty">没有自动识别到正文图（Fig. N）。如果论文中有图，可能是扫描版或图注格式特殊；正文仍可生成，但这一版暂不支持手动新增图片。</div>';
+    $('figureCount').textContent = '';
+    return;
+  }
+  const used = new Set((state.meta && state.meta.used_figures) || []);
+  const id = enc(state.currentId);
+  const v = enc((job && job.updated_at) || Date.now());
+  grid.innerHTML = figs.map((fig) => {
+    const n = Number(fig.number);
+    const isUsed = used.has(n);
+    const src = `/api/runs/${id}/figures/${n}?v=${v}`;
+    const caption = fig.caption || '';
+    const shortCap = caption.length > 150 ? caption.slice(0, 150) + '…' : (caption || '（无图注）');
+    return `<div class="figure-card" data-fig="${n}">
+      <div class="figure-thumb"><img loading="lazy" src="${src}" alt="图${n}" /></div>
+      <div class="figure-body">
+        <div class="figure-head"><strong>图${n}</strong><span>第${Number(fig.page) || '?'}页 · ${Number(fig.width) || 0}×${Number(fig.height) || 0}</span></div>
+        <div class="figure-caption" title="${escapeHtml(caption)}">${escapeHtml(shortCap)}</div>
+        <div class="figure-flags"><span class="used-flag ${isUsed ? '' : 'unused'}">${isUsed ? '正文已使用' : '正文未使用'}</span></div>
+        <div class="figure-actions">
+          <button type="button" class="mini-btn" data-fig-action="replace" data-n="${n}">替换</button>
+          <button type="button" class="mini-btn" data-fig-action="recrop" data-n="${n}">重新裁剪</button>
+          <button type="button" class="mini-btn" data-fig-action="insert" data-n="${n}">插入正文</button>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+  $('figureCount').textContent = `${figs.length} 张`;
+}
+
+function renderCoverPanel() {
+  const job = state.job;
+  const cover = job && job.cover;
+  const figs = (job && job.figures) || [];
+  const panel = $('coverPanel');
+  if (!cover || !cover.file) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  const id = enc(state.currentId);
+  const v = enc(job.updated_at || Date.now());
+  $('coverImg').src = `/api/runs/${id}/cover.jpg?v=${v}`;
+  $('coverInfo').textContent = `${cover.width || '?'}×${cover.height || '?'} · 来源：图${cover.source_figure ?? '?'}`;
+  const sel = $('coverSource');
+  sel.innerHTML = figs.map((f) => {
+    const n = Number(f.number);
+    return `<option value="${n}" ${n === Number(cover.source_figure) ? 'selected' : ''}>封面来源：图${n}</option>`;
+  }).join('');
+  $('downloadCoverBtn').href = `/api/runs/${id}/cover.jpg?v=${Date.now()}`;
+  $('downloadCoverBtn').setAttribute('download', '封面.jpg');
+  $('downloadImagesBtn').href = `/api/runs/${id}/images.zip`;
+}
+
+function applyAssetJob(job) {
+  if (!job) return;
+  state.job = job;
+  updateChrome();
+  renderFigurePanel();
+  renderCoverPanel();
+  scheduleRender(true);
+}
+
+/* --------------------------------------------------------------- preview */
+function scheduleRender(immediate = false) {
+  clearTimeout(state.renderTimer);
+  state.renderTimer = setTimeout(renderNow, immediate ? 0 : 220);
+}
+
+async function renderNow() {
+  if (!state.currentId || !state.job || state.job.status !== 'done') return;
+  const id = state.currentId;
+  const md = $('editor').value;
+  const seq = ++state.renderSeq;
+  try {
+    const res = await api(`/api/runs/${enc(id)}/render`, { method: 'POST', body: { markdown: md } });
+    if (seq !== state.renderSeq || state.currentId !== id) return;
+    state.meta = res.meta || {};
+    state.renderWarnings = res.warnings || [];
+    $('previewTitle').textContent = state.meta.title || '（未填写题目）';
+    $('previewBody').innerHTML = res.html || '';
+    updateMetaPanel();
+    updateUsedBadges();
+    updateWarnings();
+  } catch (e) {
+    if (seq === state.renderSeq && state.currentId === id) {
+      toast('预览渲染失败：' + e.message, 'error');
+    }
+  }
+}
+
+/* ---------------------------------------------------------------- autosave */
+function scheduleSave() {
+  if (!state.job || state.job.status !== 'done') return;
+  state.dirty = true;
+  $('saveState').textContent = '编辑中…';
+  clearTimeout(state.saveTimer);
+  state.saveTimer = setTimeout(saveNow, 800);
+}
+
+async function saveNow() {
+  if (!state.currentId || !state.job || state.job.status !== 'done') return;
+  if (!state.dirty) return;
+  const id = state.currentId;
+  const md = $('editor').value;
+  const seq = ++state.saveSeq;
+  state.dirty = false;
+  try {
+    const res = await api(`/api/runs/${enc(id)}/markdown`, { method: 'POST', body: { markdown: md } });
+    if (state.currentId !== id) return;
+    if (!state.dirty) {
+      $('saveState').textContent = '已保存 ' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
+    if (res && res.title) {
+      const run = state.runs.find((r) => r.id === id);
+      if (run && run.title !== res.title) {
+        run.title = res.title;
+        renderRunList();
+      }
+    }
+  } catch (e) {
+    if (state.currentId === id) {
+      state.dirty = true;
+      $('saveState').textContent = '保存失败';
+      toast('自动保存失败：' + e.message, 'error');
+    }
+  }
+}
+
+async function flushSave() {
+  clearTimeout(state.saveTimer);
+  if (state.dirty) await saveNow();
+}
+
+/* ------------------------------------------------------------------ runs */
+async function selectRun(id) {
+  if (state.currentId === id && state.job) return;
+  await flushSave();
+  clearTimeout(state.renderTimer);
+  clearTimeout(state.saveTimer);
+  state.renderSeq += 1;
+  state.saveSeq += 1;
+  state.currentId = id;
+  state.job = null;
+  state.markdown = '';
+  state.meta = null;
+  state.renderWarnings = [];
+  renderRunList();
+  try {
+    const data = await api(`/api/runs/${enc(id)}`);
+    if (state.currentId !== id) return;
+    state.job = data.job;
+    state.markdown = data.markdown || '';
+    updateChrome();
+    if (state.job.status === 'done') enterWorkspace();
+    if (isActive(state.job.status)) ensurePolling();
+    stopPollingIfIdle();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+async function uploadFiles(fileList) {
+  const files = Array.from(fileList || []).filter((f) => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');
+  if (!files.length) {
+    toast('请选择 PDF 文件', 'error');
+    return;
+  }
+  await flushSave();
+  const newIds = [];
+  for (const f of files) {
+    try {
+      const res = await api('/api/runs', {
+        method: 'POST',
+        body: f,
+        headers: { 'Content-Type': 'application/pdf', 'X-Filename': enc(f.name) },
+      });
+      if (res && res.id) newIds.push(res.id);
+    } catch (e) {
+      toast(`「${f.name}」提交失败：${e.message}`, 'error', 5000);
+    }
+  }
+  $('fileInput').value = '';
+  if (!newIds.length) return;
+  await refreshRuns();
+  await selectRun(newIds[0]);
+  ensurePolling();
+  toast(newIds.length > 1 ? `已提交 ${newIds.length} 篇论文，会逐篇生成` : '已提交，开始生成…');
+}
+
+async function regenerate() {
+  if (!state.currentId) return;
+  if (!window.confirm('重新生成一篇新的文章？当前这篇和它的编辑不会被改动。')) return;
+  await flushSave();
+  try {
+    const res = await api(`/api/runs/${enc(state.currentId)}/regenerate`, { method: 'POST', body: {} });
+    await refreshRuns();
+    await selectRun(res.id);
+    ensurePolling();
+    toast('已提交重新生成');
+  } catch (e) {
+    toast('重新生成失败：' + e.message, 'error');
+  }
+}
+
+/* ---------------------------------------------------------------- polling */
+function ensurePolling() {
+  if (!state.pollTimer) state.pollTimer = setInterval(pollTick, 1500);
+}
+
+function stopPollingIfIdle() {
+  const active = state.runs.some((r) => isActive(r.status)) || (state.job && isActive(state.job.status));
+  if (!active && state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+}
+
+async function pollTick() {
+  if (state.polling) return;
+  state.polling = true;
+  try {
+    await refreshRuns();
+    const id = state.currentId;
+    if (id && state.job && isActive(state.job.status)) {
+      const data = await api(`/api/runs/${enc(id)}`);
+      if (state.currentId !== id) return;
+      const newJob = data.job;
+      const wasActive = isActive(state.job.status);
+      state.job = newJob;
+      if (isActive(newJob.status)) {
+        updateChrome();
+      } else {
+        updateChrome();
+        if (newJob.status === 'done' && wasActive) {
+          state.markdown = data.markdown || '';
+          enterWorkspace();
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('poll failed', e);
+  } finally {
+    state.polling = false;
+    stopPollingIfIdle();
+  }
+}
+
+/* -------------------------------------------------------- copy / download */
+async function writeRich(html, text) {
+  try {
+    if (navigator.clipboard && window.ClipboardItem) {
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob([text], { type: 'text/plain' }),
+      })]);
+      return true;
+    }
+  } catch (e) {
+    console.warn('clipboard.write failed', e);
+  }
+  try {
+    const holder = document.createElement('div');
+    holder.setAttribute('contenteditable', 'true');
+    holder.style.cssText = 'position:fixed;left:-9999px;top:0;width:677px;opacity:0;pointer-events:none;background:#fff;';
+    holder.innerHTML = html;
+    document.body.appendChild(holder);
+    const range = document.createRange();
+    range.selectNodeContents(holder);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    const ok = document.execCommand('copy');
+    sel.removeAllRanges();
+    holder.remove();
+    if (ok) return true;
+  } catch (e) {
+    console.warn('fallback copy failed', e);
+  }
+  return false;
+}
+
+function openFallback(html) {
+  $('fallbackContent').innerHTML = html;
+  $('fallbackModal').hidden = false;
+  setTimeout(selectFallback, 80);
+}
+
+function selectFallback() {
+  const content = $('fallbackContent');
+  content.focus();
+  const range = document.createRange();
+  range.selectNodeContents(content);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+async function copyToWechat() {
+  if (!state.job || state.job.status !== 'done') return;
+  const btn = $('copyWechatBtn');
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '准备中…';
+  try {
+    const res = await api(`/api/runs/${enc(state.currentId)}/clipboard`, {
+      method: 'POST',
+      body: { markdown: $('editor').value },
+    });
+    const ok = await writeRich(res.html || '', res.text || '');
+    if (ok) {
+      toast('正文已复制：到公众号后台正文里粘贴。标题、作者、摘要、原文链接在下方“公众号字段”逐个复制，封面用“下载封面”上传。', 'info', 6500);
+    } else {
+      openFallback(res.html || '');
+    }
+  } catch (e) {
+    toast('复制失败：' + e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+async function downloadHtml() {
+  if (!state.job || state.job.status !== 'done') return;
+  try {
+    const res = await api(`/api/runs/${enc(state.currentId)}/export`, {
+      method: 'POST',
+      body: { markdown: $('editor').value },
+    });
+    const blob = new Blob([res.html || ''], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = res.filename || '推文.html';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast('已下载 HTML（图片已内嵌，可直接打开查看）');
+  } catch (e) {
+    toast('下载失败：' + e.message, 'error');
+  }
+}
+
+/* --------------------------------------------------------------- settings */
+async function loadSettings() {
+  try {
+    const data = await api('/api/settings');
+    state.settings = data;
+    const cfg = data.settings || {};
+    $('setAuthor').value = cfg.author || '';
+    $('setAccount').value = cfg.account_name || '';
+    $('setModel').value = cfg.model || '';
+    $('setEffort').value = cfg.reasoning_effort || 'high';
+    $('setThinking').checked = cfg.thinking !== false;
+    $('promptEditor').value = data.prompt || '';
+    $('contractView').textContent = data.technical_contract || '';
+    $('promptState').textContent = '';
+    $('settingsState').textContent = '';
+    updateBadges(data);
+  } catch (e) {
+    toast('读取设置失败：' + e.message, 'error');
+  }
+}
+
+async function savePrompt() {
+  const text = $('promptEditor').value;
+  if (!text.trim()) { toast('Prompt 不能为空', 'error'); return; }
+  $('promptState').textContent = '保存中…';
+  try {
+    const res = await api('/api/settings', { method: 'POST', body: { prompt: text } });
+    state.settings = res;
+    $('promptState').textContent = '已保存，下一次生成生效';
+    toast('Prompt 已保存');
+    updateBadges(res);
+  } catch (e) {
+    $('promptState').textContent = '保存失败';
+    toast(e.message, 'error');
+  }
+}
+
+async function restorePrompt() {
+  if (!window.confirm('恢复初始 Prompt？当前 prompt.txt 会先备份，再替换成最初提供的版本。')) return;
+  try {
+    const res = await api('/api/prompt/restore', { method: 'POST', body: {} });
+    state.settings = res;
+    $('promptEditor').value = res.prompt || '';
+    $('promptState').textContent = '已恢复初始版本';
+    toast('已恢复初始 Prompt');
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+async function saveSettings() {
+  const body = {
+    author: $('setAuthor').value.trim(),
+    account_name: $('setAccount').value.trim(),
+    model: $('setModel').value.trim(),
+    thinking: $('setThinking').checked,
+    reasoning_effort: $('setEffort').value,
+  };
+  $('settingsState').textContent = '保存中…';
+  try {
+    const res = await api('/api/settings', { method: 'POST', body });
+    state.settings = res;
+    updateBadges(res);
+    $('settingsState').textContent = '已保存';
+    toast('设置已保存');
+  } catch (e) {
+    $('settingsState').textContent = '保存失败';
+    toast(e.message, 'error');
+  }
+}
+
+/* ------------------------------------------------------------ figure ops */
+function currentFigure(n) {
+  return ((state.job && state.job.figures) || []).find((f) => Number(f.number) === Number(n));
+}
+
+function openFigureCrop(n) {
+  const fig = currentFigure(n);
+  if (!fig) return;
+  let initial = null;
+  if (Array.isArray(fig.bbox) && Array.isArray(fig.page_size) && fig.bbox.length >= 4 && fig.page_size.length >= 2) {
+    const [x0, y0, x1, y1] = fig.bbox;
+    const [pw, ph] = fig.page_size;
+    if (pw && ph) initial = { x: x0 / pw, y: y0 / ph, w: (x1 - x0) / pw, h: (y1 - y0) / ph };
+  }
+  const page = Number(fig.page) || 1;
+  openCropModal({
+    kind: 'figure',
+    number: Number(n),
+    page,
+    imageUrl: `/api/runs/${enc(state.currentId)}/pages/${page}?v=${Date.now()}`,
+    aspect: null,
+    initialRect: initial,
+  });
+}
+
+function openCoverCrop() {
+  const cover = state.job && state.job.cover;
+  const figs = (state.job && state.job.figures) || [];
+  if (!cover || !figs.length) return;
+  const n = Number(cover.source_figure || figs[0].number);
+  const initial = (cover.rect && Array.isArray(cover.rect) && cover.rect.length === 4 && Number(cover.source_figure) === n)
+    ? { x: cover.rect[0], y: cover.rect[1], w: cover.rect[2] - cover.rect[0], h: cover.rect[3] - cover.rect[1] }
+    : null;
+  openCropModal({
+    kind: 'cover',
+    number: n,
+    imageUrl: `/api/runs/${enc(state.currentId)}/figures/${n}?v=${Date.now()}`,
+    aspect: 2.35,
+    initialRect: initial,
+  });
+}
+
+function insertFigureMarker(n) {
+  const md = $('editor').value;
+  const re = new RegExp('\\[\\[\\s*FIG\\s*[:：]\\s*' + Number(n) + '\\s*(?:\\||\\]\\])', 'i');
+  if (re.test(md)) {
+    toast(`正文里已经引用了图${n}`);
+    return;
+  }
+  const fig = currentFigure(n);
+  let cap = (fig && fig.caption) || '';
+  cap = cap.replace(/^\s*(?:Fig\.?|Figure)\s*\d+\s*[|:：.]\s*/i, '').replace(/\s+/g, ' ').trim();
+  const firstSentence = cap.split(/(?<=[.。!?！？])\s/)[0] || cap;
+  cap = firstSentence.length > 36 ? firstSentence.slice(0, 36) + '…' : firstSentence;
+  cap = cap.replace(/\]\]/g, '').replace(/\|/g, '｜').replace(/\n/g, ' ');
+  const marker = `\n[[FIG:${Number(n)}|${cap}]]\n`;
+  const ta = $('editor');
+  const start = ta.selectionStart ?? md.length;
+  const end = ta.selectionEnd ?? md.length;
+  ta.value = md.slice(0, start) + marker + md.slice(end);
+  ta.focus();
+  const pos = start + marker.length;
+  ta.setSelectionRange(pos, pos);
+  ta.dispatchEvent(new Event('input', { bubbles: true }));
+  toast(`已插入图${n}（图注可在编辑器里改）`);
+}
+
+async function replaceFigure(n, file) {
+  if (!file) return;
+  try {
+    const res = await api(`/api/runs/${enc(state.currentId)}/figures/${n}/replace`, {
+      method: 'POST',
+      body: file,
+      headers: { 'Content-Type': file.type || 'application/octet-stream', 'X-Filename': enc(file.name || 'image.png') },
+    });
+    applyAssetJob(res.job);
+    toast(`图${n} 已替换`);
+  } catch (e) {
+    toast('替换失败：' + e.message, 'error');
+  }
+}
+
+/* ----------------------------------------------------------- crop modal */
+function defaultCoverRect(nw, nh, aspect) {
+  if (!nw || !nh) return { x: 0, y: 0, w: 1, h: 1 };
+  if (nw / nh >= aspect) {
+    const w = (nh * aspect) / nw;
+    return { x: (1 - w) / 2, y: 0, w, h: 1 };
+  }
+  const h = Math.min(1, (nw / aspect) / nh);
+  return { x: 0, y: 0, w: 1, h };
+}
+
+function setCropRect(rect) {
+  if (!crop) return;
+  const x = Math.max(0, Math.min(1, Number(rect.x) || 0));
+  const y = Math.max(0, Math.min(1, Number(rect.y) || 0));
+  const w = Math.max(0, Math.min(1 - x, Number(rect.w) || 0));
+  const h = Math.max(0, Math.min(1 - y, Number(rect.h) || 0));
+  crop.rect = { x, y, w, h };
+  const box = $('cropBox');
+  if (w <= 0 || h <= 0) {
+    box.hidden = true;
+    $('cropSaveBtn').disabled = true;
+    return;
+  }
+  box.hidden = false;
+  box.style.left = `${x * 100}%`;
+  box.style.top = `${y * 100}%`;
+  box.style.width = `${w * 100}%`;
+  box.style.height = `${h * 100}%`;
+  $('cropInfo').textContent = `选区 ${Math.round(x * 100)}%, ${Math.round(y * 100)}%，宽 ${Math.round(w * 100)}% × 高 ${Math.round(h * 100)}%`;
+  $('cropSaveBtn').disabled = !(w >= 0.02 && h >= 0.02);
+}
+
+function openCropModal(opts) {
+  crop = { ...opts, rect: null };
+  $('cropTitle').textContent = opts.kind === 'figure' ? `重新裁剪 · 图${opts.number}` : '调整公众号封面';
+  $('cropHint').textContent = opts.aspect
+    ? `按住鼠标拖出选区，比例固定为 ${opts.aspect}:1。`
+    : '按住鼠标拖出要保留的区域；也可以直接应用原来的选区。';
+  $('cropBox').hidden = true;
+  $('cropSaveBtn').disabled = true;
+  $('cropInfo').textContent = '';
+  const img = $('cropImg');
+  img.onload = () => {
+    if (!crop) return;
+    let rect = opts.initialRect || null;
+    if (!rect && opts.kind === 'cover' && opts.aspect) {
+      rect = defaultCoverRect(img.naturalWidth, img.naturalHeight, opts.aspect);
+    }
+    if (rect) setCropRect(rect);
+    else $('cropInfo').textContent = '在图片上拖出选区';
+  };
+  img.onerror = () => {
+    if (crop) $('cropHint').textContent = '图片加载失败，请关闭窗口后重试。';
+  };
+  $('cropModal').hidden = false;
+  img.removeAttribute('src');
+  img.src = opts.imageUrl;
+}
+
+function closeCrop() {
+  $('cropModal').hidden = true;
+  crop = null;
+  $('cropImg').removeAttribute('src');
+  $('cropBox').hidden = true;
+}
+
+function beginCropDrag(e) {
+  if (!crop) return;
+  if (e.button !== undefined && e.button !== 0) return;
+  e.preventDefault();
+  const stage = $('cropStage');
+  const bounds = stage.getBoundingClientRect();
+  if (!bounds.width || !bounds.height) return;
+  const clamp = (v) => Math.max(0, Math.min(1, v));
+  const sx = clamp((e.clientX - bounds.left) / bounds.width);
+  const sy = clamp((e.clientY - bounds.top) / bounds.height);
+  let moved = false;
+  const onMove = (ev) => {
+    if (!crop) return;
+    const cx = clamp((ev.clientX - bounds.left) / bounds.width);
+    const cy = clamp((ev.clientY - bounds.top) / bounds.height);
+    const dx = cx - sx;
+    const dy = cy - sy;
+    if (Math.abs(dx) < 0.004 && Math.abs(dy) < 0.004 && !moved) return;
+    moved = true;
+    let rect;
+    if (crop.aspect) {
+      const maxW = dx >= 0 ? 1 - sx : sx;
+      const maxH = dy >= 0 ? 1 - sy : sy;
+      let w = Math.abs(dx);
+      let h = Math.abs(dy);
+      if (w / Math.max(h, 1e-9) > crop.aspect) h = w / crop.aspect; else w = h * crop.aspect;
+      const scale = Math.min(1, maxW / Math.max(w, 1e-9), maxH / Math.max(h, 1e-9));
+      w *= scale;
+      h *= scale;
+      rect = { x: dx >= 0 ? sx : sx - w, y: dy >= 0 ? sy : sy - h, w, h };
+    } else {
+      rect = {
+        x: Math.min(sx, cx),
+        y: Math.min(sy, cy),
+        w: Math.abs(dx),
+        h: Math.abs(dy),
+      };
+    }
+    setCropRect(rect);
+  };
+  const onUp = () => {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+  };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+}
+
+async function saveCrop() {
+  if (!crop || !crop.rect) return;
+  const x = crop.rect.x;
+  const y = crop.rect.y;
+  const w = crop.rect.w;
+  const h = crop.rect.h;
+  const rect = [x, y, x + w, y + h];
+  const id = state.currentId;
+  const kind = crop.kind;
+  const number = crop.number;
+  const page = crop.page;
+  const btn = $('cropSaveBtn');
+  btn.disabled = true;
+  try {
+    let res;
+    if (kind === 'figure') {
+      res = await api(`/api/runs/${enc(id)}/figures/${number}/recrop`, {
+        method: 'POST',
+        body: { page, rect },
+      });
+    } else {
+      res = await api(`/api/runs/${enc(id)}/cover`, {
+        method: 'POST',
+        body: { source_figure: number, rect },
+      });
+    }
+    closeCrop();
+    if (state.currentId !== id) return;
+    applyAssetJob(res.job);
+    toast(kind === 'figure' ? `图${number} 已重新裁剪` : '封面裁剪已更新');
+  } catch (e) {
+    btn.disabled = false;
+    toast('裁剪失败：' + e.message, 'error');
+  }
+}
+
+/* ----------------------------------------------------------------- events */
+function bindEvents() {
+  $$('.tab').forEach((btn) => btn.addEventListener('click', () => setView(btn.dataset.view)));
+
+  // upload buttons / dropzone
+  $('newRunBtn').addEventListener('click', () => $('fileInput').click());
+  $('pickFileBtn').addEventListener('click', (e) => { e.stopPropagation(); $('fileInput').click(); });
+  $('dropzone').addEventListener('click', () => $('fileInput').click());
+  $('dropzone').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('fileInput').click(); }
+  });
+  $('fileInput').addEventListener('change', (e) => {
+    const files = e.target.files;
+    uploadFiles(files);
+    $('fileInput').value = '';
+  });
+  ['dragenter', 'dragover'].forEach((ev) => {
+    $('dropzone').addEventListener(ev, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      $('dropzone').classList.add('dragover');
+    });
+  });
+  ['dragleave', 'dragend'].forEach((ev) => {
+    $('dropzone').addEventListener(ev, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      $('dropzone').classList.remove('dragover');
+    });
+  });
+  $('dropzone').addEventListener('drop', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    $('dropzone').classList.remove('dragover');
+    if (e.dataTransfer && e.dataTransfer.files) uploadFiles(e.dataTransfer.files);
+  });
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', (e) => e.preventDefault());
+
+  // run list (delegated)
+  $('runList').addEventListener('click', (e) => {
+    const item = e.target.closest('.run-item');
+    if (item && item.dataset.runId) selectRun(item.dataset.runId);
+  });
+
+  // editor
+  $('editor').addEventListener('input', () => {
+    if (!state.job || state.job.status !== 'done') return;
+    scheduleSave();
+    scheduleRender();
+  });
+
+  // job actions
+  $('copyWechatBtn').addEventListener('click', copyToWechat);
+  $('downloadHtmlBtn').addEventListener('click', downloadHtml);
+  $('regenBtn').addEventListener('click', regenerate);
+
+  // meta copy buttons (delegated)
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-copy-meta]');
+    if (!btn) return;
+    const key = btn.dataset.copyMeta;
+    const val = state.meta ? state.meta[key] : '';
+    if (!val) { toast('还没有内容，请检查题目或文献信息', 'error'); return; }
+    copyText(val, btn.textContent.trim());
+  });
+
+  // figure actions (delegated)
+  $('figureGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-fig-action]');
+    if (!btn) return;
+    const n = Number(btn.dataset.n);
+    const action = btn.dataset.figAction;
+    if (action === 'insert') insertFigureMarker(n);
+    else if (action === 'replace') {
+      state.pendingReplace = n;
+      $('figureReplaceInput').value = '';
+      $('figureReplaceInput').click();
+    } else if (action === 'recrop') openFigureCrop(n);
+  });
+  $('figureReplaceInput').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    const n = state.pendingReplace;
+    e.target.value = '';
+    state.pendingReplace = null;
+    if (file && n) await replaceFigure(n, file);
+  });
+
+  // cover
+  $('coverSource').addEventListener('change', async (e) => {
+    const n = Number(e.target.value);
+    if (!n || !state.currentId) return;
+    try {
+      const res = await api(`/api/runs/${enc(state.currentId)}/cover`, {
+        method: 'POST',
+        body: { source_figure: n },
+      });
+      applyAssetJob(res.job);
+      toast('封面来源已更换');
+    } catch (err) {
+      toast('更换封面来源失败：' + err.message, 'error');
+    }
+  });
+  $('coverCropBtn').addEventListener('click', openCoverCrop);
+
+  // settings
+  $('savePromptBtn').addEventListener('click', savePrompt);
+  $('restorePromptBtn').addEventListener('click', restorePrompt);
+  $('saveSettingsBtn').addEventListener('click', saveSettings);
+  $('shutdownBtn').addEventListener('click', async () => {
+    if (!window.confirm('退出 PaperRead 服务？退出后这个页面不能再加载内容，需要时请重新双击桌面的 PaperRead 图标。')) return;
+    const btn = $('shutdownBtn');
+    btn.disabled = true;
+    $('shutdownState').textContent = '正在退出…';
+    try {
+      await api('/api/shutdown', { method: 'POST', body: {} });
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+      document.body.innerHTML = '<div class="shutdown-screen"><div class="brand-mark">P</div><h1>PaperRead 已停止</h1><p>可以关闭这个页面；需要时再双击桌面的 PaperRead 图标。</p></div>';
+    } catch (e) {
+      btn.disabled = false;
+      $('shutdownState').textContent = e.message;
+      toast(e.message, 'error');
+    }
+  });
+
+  // modals close
+  $$('[data-close]').forEach((btn) => btn.addEventListener('click', () => {
+    const id = btn.dataset.close;
+    if (id === 'cropModal') closeCrop();
+    else {
+      const modal = $(id);
+      if (modal) modal.hidden = true;
+      if (id === 'fallbackModal') $('fallbackContent').innerHTML = '';
+    }
+  }));
+  ['cropModal', 'fallbackModal'].forEach((id) => {
+    $(id).addEventListener('click', (e) => {
+      if (e.target !== $(id)) return;
+      if (id === 'cropModal') closeCrop();
+      else { $(id).hidden = true; $('fallbackContent').innerHTML = ''; }
+    });
+  });
+  $('fallbackSelectBtn').addEventListener('click', selectFallback);
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!$('cropModal').hidden) closeCrop();
+    if (!$('fallbackModal').hidden) {
+      $('fallbackModal').hidden = true;
+      $('fallbackContent').innerHTML = '';
+    }
+  });
+
+  // crop interactions
+  $('cropStage').addEventListener('mousedown', beginCropDrag);
+  $('cropSaveBtn').addEventListener('click', saveCrop);
+
+  // best-effort save when closing the tab
+  window.addEventListener('beforeunload', () => {
+    if (!state.dirty || !state.currentId || !state.job || state.job.status !== 'done') return;
+    try {
+      const payload = JSON.stringify({ markdown: $('editor').value });
+      navigator.sendBeacon(`/api/runs/${enc(state.currentId)}/markdown`, new Blob([payload], { type: 'application/json' }));
+    } catch (_) { /* ignore */ }
+  });
+}
+
+/* ------------------------------------------------------------------- init */
+async function init() {
+  bindEvents();
+  if (location.hash === '#settings') setView('settings');
+  await refreshHealth();
+  await refreshRuns();
+  if (state.runs.length) {
+    await selectRun(state.runs[0].id);
+    if (state.runs.some((r) => isActive(r.status))) ensurePolling();
+  } else {
+    stopPollingIfIdle();
+  }
+}
+
+init();
