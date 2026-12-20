@@ -173,7 +173,18 @@ main { min-height: calc(100vh - 64px); }
   padding: 2px 2px 10px;
 }
 .run-empty { color: var(--muted); font-size: 12px; padding: 18px 8px; line-height: 1.8; }
-.folder-block { display: flex; flex-direction: column; }
+.folder-block {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  transition: background 0.12s, outline-color 0.12s;
+}
+.folder-block.drag-over {
+  background: #e6f2da;
+  outline: 2px dashed #7da63f;
+}
 .folder-head { display: flex; align-items: center; gap: 2px; }
 .folder-toggle {
   flex: 1;
@@ -255,6 +266,19 @@ main { min-height: calc(100vh - 64px); }
   border-color: var(--line-strong);
   box-shadow: 0 2px 8px rgba(20, 35, 20, 0.06);
 }
+.run-item.selected {
+  background: #eff6e7;
+  border-color: #d3e3c0;
+}
+.run-item.selected:hover { background: #e7f1dc; }
+.run-item.active.selected {
+  background: #f7fbf2;
+  border-color: #bfd7a2;
+  box-shadow: 0 2px 9px rgba(20, 35, 20, 0.08);
+}
+.run-item.active.selected:hover { background: #f1f8e9; }
+.run-item.dragging { opacity: 0.45; }
+.is-dragging-runs .run-item { cursor: grabbing; }
 .run-dot { width: 8px; height: 8px; border-radius: 50%; background: #c7cfc3; margin-top: 1px; }
 .run-dot.status-done { background: #6ba21e; }
 .run-dot.status-failed { background: #d2544b; }
@@ -296,8 +320,15 @@ main { min-height: calc(100vh - 64px); }
 }
 .run-item:hover .run-more,
 .run-item.active .run-more,
+.run-item.selected .run-more,
 .run-more:focus-visible { opacity: 0.9; }
 .run-more:hover { background: #e8efe3; color: var(--ink); opacity: 1; }
+.sidebar-hint {
+  padding: 2px 6px 8px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.6;
+}
 .sidebar-foot {
   border-top: 1px solid var(--line);
   padding: 10px 6px 2px;
@@ -944,7 +975,7 @@ main { min-height: calc(100vh - 64px); }
   .sidebar { border-right: 0; border-bottom: 1px solid var(--line); padding: 12px 14px; }
   .run-list { flex-direction: column; overflow-x: hidden; overflow-y: auto; max-height: 42vh; padding-bottom: 4px; }
   .run-item { min-width: 0; }
-  .sidebar-foot { display: none; }
+  .sidebar-foot, .sidebar-hint { display: none; }
   .main { overflow: visible; padding: 16px 14px 42px; }
   .job-head { flex-direction: column; gap: 10px; }
   .job-actions { width: 100%; }

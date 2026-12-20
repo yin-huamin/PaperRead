@@ -30,6 +30,10 @@ const state = {
   runs: [],
   folders: [],
   collapsedFolders: new Set(),
+  selectedRunIds: new Set(),
+  selectionAnchorId: null,
+  dragging: false,
+  draggingRunIds: [],
   currentId: null,
   job: null,
   markdown: '',
@@ -192,10 +196,66 @@ function persistCollapsedFolders() {
   } catch (_) { /* ignore */ }
 }
 
+function getVisibleRunIds() {
+  const list = $('runList');
+  if (!list) return [];
+  return Array.from(list.querySelectorAll('.run-item'))
+    .filter((el) => !el.closest('.folder-children[hidden]'))
+    .map((el) => el.dataset.runId)
+    .filter(Boolean);
+}
+
+function updateDragHint() {
+  const hint = $('dragHint');
+  if (!hint) return;
+  const show = state.folders.length > 0 && state.runs.length > 0;
+  hint.hidden = !show;
+  if (!show) return;
+  const visible = new Set(getVisibleRunIds());
+  const count = [...state.selectedRunIds].filter((id) => visible.has(id)).length;
+  hint.textContent = count > 1
+    ? `已选 ${count} 篇论文：拖到文件夹即可移动`
+    : '按住 Ctrl/⌘ 或 Shift 多选，再拖到文件夹';
+}
+
+function updateRunSelectionClasses() {
+  const list = $('runList');
+  if (!list) return;
+  for (const el of list.querySelectorAll('.run-item')) {
+    const selected = state.selectedRunIds.has(el.dataset.runId);
+    el.classList.toggle('selected', selected);
+    el.setAttribute('aria-selected', selected ? 'true' : 'false');
+  }
+  updateDragHint();
+}
+
+function pruneRunSelection() {
+  const present = new Set(state.runs.map((r) => r.id));
+  state.selectedRunIds = new Set([...state.selectedRunIds].filter((id) => present.has(id)));
+  if (state.selectionAnchorId && !present.has(state.selectionAnchorId)) state.selectionAnchorId = null;
+}
+
+function pruneSelectionToVisible() {
+  const visible = new Set(getVisibleRunIds());
+  state.selectedRunIds = new Set([...state.selectedRunIds].filter((id) => visible.has(id)));
+  if (state.selectionAnchorId && !visible.has(state.selectionAnchorId)) state.selectionAnchorId = null;
+  updateRunSelectionClasses();
+}
+
+function clearRunSelection() {
+  if (!state.selectedRunIds.size && !state.selectionAnchorId) return;
+  state.selectedRunIds = new Set();
+  state.selectionAnchorId = null;
+  updateRunSelectionClasses();
+}
+
 function renderRunItem(r) {
   const title = r.title || r.filename || '未命名';
-  const active = r.id === state.currentId ? ' active' : '';
-  return `<div class="run-item${active}" role="button" tabindex="0" data-run-id="${escapeHtml(r.id)}" aria-label="打开 ${escapeHtml(title)}">
+  const selected = state.selectedRunIds.has(r.id);
+  const classes = ['run-item'];
+  if (r.id === state.currentId) classes.push('active');
+  if (selected) classes.push('selected');
+  return `<div class="${classes.join(' ')}" role="button" tabindex="0" draggable="true" data-run-id="${escapeHtml(r.id)}" aria-label="打开 ${escapeHtml(title)}" aria-selected="${selected ? 'true' : 'false'}">
     <span class="run-dot status-${escapeHtml(r.status || '')}"></span>
     <span class="run-text">
       <span class="run-name">${escapeHtml(title)}</span>
@@ -211,7 +271,7 @@ function renderFolderBlock(folderId, name, runs, isReal) {
   const collapsed = state.collapsedFolders.has(key);
   const children = runs.length
     ? runs.map(renderRunItem).join('')
-    : '<div class="folder-empty">空文件夹</div>';
+    : `<div class="folder-empty">${isReal ? '空文件夹' : '暂无未分类论文'}</div>`;
   return `<div class="folder-block" data-folder-block="${escapeHtml(key)}">
     <div class="folder-head">
       <button class="folder-toggle" type="button" data-folder-toggle="${escapeHtml(key)}" aria-expanded="${collapsed ? 'false' : 'true'}">
@@ -229,6 +289,7 @@ function renderRunList() {
   const container = $('runList');
   if (!state.runs.length && !state.folders.length) {
     container.innerHTML = '<div class="run-empty">还没有论文。把 PDF 拖进来，或点右上角“＋ 论文”。</div>';
+    updateDragHint();
     return;
   }
   const known = new Set(state.folders.map((f) => f.id));
@@ -239,10 +300,11 @@ function renderRunList() {
     true,
   ));
   const uncategorized = state.runs.filter((r) => !r.folder_id || !known.has(r.folder_id));
-  if (uncategorized.length) {
+  if (uncategorized.length || state.folders.length) {
     groups.push(renderFolderBlock('', '未分类', uncategorized, false));
   }
   container.innerHTML = groups.join('');
+  updateDragHint();
 }
 
 async function refreshRuns() {
@@ -250,7 +312,8 @@ async function refreshRuns() {
     const data = await api('/api/runs');
     state.runs = data.runs || [];
     state.folders = data.folders || [];
-    renderRunList();
+    pruneRunSelection();
+    if (!state.dragging) renderRunList();
   } catch (e) {
     // polling errors are transient; don't spam the user
     console.warn('refreshRuns failed', e);
@@ -361,24 +424,135 @@ async function deleteFolder(folderId) {
   }
 }
 
-async function moveRunToFolder(runId, folderId) {
+async function moveRunsToFolder(runIds, folderId) {
   closeItemMenu();
+  const target = folderId || null;
+  const ids = [...new Set(runIds || [])].filter((id) => state.runs.some((r) => r.id === id));
+  const changed = ids.filter((id) => {
+    const run = state.runs.find((r) => r.id === id);
+    return run && (run.folder_id || null) !== target;
+  });
+  if (!changed.length) return;
   try {
-    const res = await api(`/api/runs/${enc(runId)}/folder`, {
+    const results = await Promise.allSettled(changed.map((id) => api(`/api/runs/${enc(id)}/folder`, {
       method: 'POST',
-      body: { folder_id: folderId || null },
+      body: { folder_id: target },
+    })));
+    const succeeded = [];
+    const failed = [];
+    results.forEach((result, index) => {
+      if (result.status === 'fulfilled') succeeded.push(changed[index]);
+      else failed.push({ id: changed[index], reason: result.reason });
     });
-    if (state.currentId === runId && state.job && res.job) state.job = res.job;
-    if (folderId) {
-      state.collapsedFolders.delete(folderId);
+    if (succeeded.includes(state.currentId) && state.job) state.job.folder_id = target;
+    if (succeeded.length && target) {
+      state.collapsedFolders.delete(target);
       persistCollapsedFolders();
     }
     await refreshRuns();
-    const folder = folderId ? state.folders.find((f) => f.id === folderId) : null;
-    toast(folder ? `已移到「${folder.name}」` : '已移到未分类');
+    if (succeeded.length) {
+      const folder = target ? state.folders.find((f) => f.id === target) : null;
+      if (folder) {
+        toast(succeeded.length > 1 ? `已将 ${succeeded.length} 篇移到「${folder.name}」` : `已移到「${folder.name}」`);
+      } else {
+        toast(succeeded.length > 1 ? `已将 ${succeeded.length} 篇移到未分类` : '已移到未分类');
+      }
+    }
+    if (failed.length) {
+      if (!succeeded.length) throw failed[0].reason;
+      toast(`已移动 ${succeeded.length} 篇，另有 ${failed.length} 篇失败：${failed[0].reason.message}`, 'error', 5000);
+    }
   } catch (e) {
     toast('移动失败：' + e.message, 'error');
   }
+}
+
+async function moveRunToFolder(runId, folderId) {
+  return moveRunsToFolder([runId], folderId);
+}
+
+/* ---------------------------------------------------------- drag & drop */
+function beginRunDrag(e) {
+  const item = e.target.closest('.run-item');
+  if (!item || !e.dataTransfer) return;
+  if (e.target.closest('button')) {
+    e.preventDefault();
+    return;
+  }
+  const id = item.dataset.runId;
+  if (!id) return;
+  let ids;
+  if (state.selectedRunIds.has(id)) {
+    const visible = new Set(getVisibleRunIds());
+    ids = [...state.selectedRunIds].filter((rid) => visible.has(rid));
+    if (!ids.length) ids = [id];
+  } else {
+    state.selectedRunIds = new Set([id]);
+    state.selectionAnchorId = id;
+    updateRunSelectionClasses();
+    ids = [id];
+  }
+  state.dragging = true;
+  state.draggingRunIds = ids;
+  closeItemMenu();
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData('text/plain', ids.join(','));
+  e.dataTransfer.setData('application/x-paperread-run-ids', JSON.stringify(ids));
+  const list = $('runList');
+  if (list) {
+    for (const rid of ids) {
+      const el = list.querySelector(`.run-item[data-run-id="${CSS.escape(rid)}"]`);
+      if (el) el.classList.add('dragging');
+    }
+  }
+  document.body.classList.add('is-dragging-runs');
+}
+
+function overRunDrop(e) {
+  if (!state.dragging || !state.draggingRunIds.length) return;
+  const block = e.target.closest('.folder-block');
+  if (!block) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+  for (const el of $('runList').querySelectorAll('.folder-block.drag-over')) {
+    if (el !== block) el.classList.remove('drag-over');
+  }
+  block.classList.add('drag-over');
+}
+
+function leaveRunDrop(e) {
+  const block = e.target.closest('.folder-block');
+  if (!block) return;
+  const next = e.relatedTarget;
+  if (!(next instanceof Node) || !block.contains(next)) {
+    block.classList.remove('drag-over');
+  }
+}
+
+function dropOnFolder(e) {
+  if (!state.dragging || !state.draggingRunIds.length) return;
+  const block = e.target.closest('.folder-block');
+  if (!block) return;
+  e.preventDefault();
+  const ids = state.draggingRunIds.slice();
+  const targetKey = block.dataset.folderBlock || '';
+  const folderId = targetKey === '__uncat__' ? null : targetKey;
+  for (const el of $('runList').querySelectorAll('.folder-block.drag-over')) {
+    el.classList.remove('drag-over');
+  }
+  moveRunsToFolder(ids, folderId);
+}
+
+function endRunDrag() {
+  document.body.classList.remove('is-dragging-runs');
+  const list = $('runList');
+  if (list) {
+    list.querySelectorAll('.run-item.dragging').forEach((el) => el.classList.remove('dragging'));
+    list.querySelectorAll('.folder-block.drag-over').forEach((el) => el.classList.remove('drag-over'));
+  }
+  state.dragging = false;
+  state.draggingRunIds = [];
+  renderRunList();
 }
 
 function clearCurrentSelection() {
@@ -392,6 +566,8 @@ function clearCurrentSelection() {
   state.meta = null;
   state.renderWarnings = [];
   state.dirty = false;
+  state.selectedRunIds = new Set();
+  state.selectionAnchorId = null;
   $('jobView').hidden = true;
   $('emptyState').hidden = false;
   $('jobError').hidden = true;
@@ -701,8 +877,39 @@ async function flushSave() {
 }
 
 /* ------------------------------------------------------------------ runs */
+function toggleRunSelection(id) {
+  const next = new Set(state.selectedRunIds);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  state.selectedRunIds = next;
+  state.selectionAnchorId = id;
+  updateRunSelectionClasses();
+}
+
+function selectRunRange(id) {
+  const ids = getVisibleRunIds();
+  const anchor = state.selectionAnchorId || state.currentId;
+  const start = ids.indexOf(anchor);
+  const end = ids.indexOf(id);
+  if (start === -1 || end === -1) {
+    state.selectedRunIds = new Set([id]);
+    state.selectionAnchorId = id;
+  } else {
+    const [lo, hi] = start <= end ? [start, end] : [end, start];
+    state.selectedRunIds = new Set(ids.slice(lo, hi + 1));
+  }
+  updateRunSelectionClasses();
+}
+
 async function selectRun(id) {
-  if (state.currentId === id && state.job) return;
+  const alreadyOpen = state.currentId === id && !!state.job;
+  const alreadySelected = state.selectedRunIds.size === 1 && state.selectedRunIds.has(id);
+  state.selectedRunIds = new Set([id]);
+  state.selectionAnchorId = id;
+  if (alreadyOpen) {
+    if (!alreadySelected) updateRunSelectionClasses();
+    return;
+  }
   await flushSave();
   clearTimeout(state.renderTimer);
   clearTimeout(state.saveTimer);
@@ -1318,10 +1525,16 @@ function bindEvents() {
       else state.collapsedFolders.add(key);
       persistCollapsedFolders();
       renderRunList();
+      pruneSelectionToVisible();
       return;
     }
     const item = e.target.closest('.run-item');
-    if (item && item.dataset.runId) selectRun(item.dataset.runId);
+    if (item && item.dataset.runId) {
+      const id = item.dataset.runId;
+      if (e.shiftKey) selectRunRange(id);
+      else if (e.ctrlKey || e.metaKey) toggleRunSelection(id);
+      else selectRun(id);
+    }
   });
   $('runList').addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -1331,6 +1544,11 @@ function bindEvents() {
     selectRun(item.dataset.runId);
   });
   $('runList').addEventListener('scroll', closeItemMenu, { passive: true });
+  $('runList').addEventListener('dragstart', beginRunDrag);
+  $('runList').addEventListener('dragover', overRunDrop);
+  $('runList').addEventListener('dragleave', leaveRunDrop);
+  $('runList').addEventListener('drop', dropOnFolder);
+  $('runList').addEventListener('dragend', endRunDrag);
 
   // item popover menu
   $('itemMenu').addEventListener('click', (e) => {
@@ -1467,11 +1685,16 @@ function bindEvents() {
   window.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
     closeItemMenu();
-    if (!$('cropModal').hidden) closeCrop();
+    if (!$('cropModal').hidden) {
+      closeCrop();
+      return;
+    }
     if (!$('fallbackModal').hidden) {
       $('fallbackModal').hidden = true;
       $('fallbackContent').innerHTML = '';
+      return;
     }
+    clearRunSelection();
   });
 
   // crop interactions
