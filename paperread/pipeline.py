@@ -5,23 +5,66 @@ import json
 import os
 import re
 import secrets
+import shutil
 import threading
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
 from . import article, config, pdf_tools
-from .deepseek import DeepSeekClient, DeepSeekError
+from .deepseek import DeepSeekClient, DeepSeekError, DeepSeekInterrupted
 
 ACTIVE_STATUSES = {"queued", "parsing", "uploading", "generating", "finalizing"}
 MAX_PDF_BYTES = 100 * 1024 * 1024
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{5,80}$")
+FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,64}$")
 
 
 class PipelineError(RuntimeError):
     pass
+
+
+class JobInterrupted(RuntimeError):
+    pass
+
+
+class JobControl:
+    """Per-run user controls (pause / cancel) for one background worker."""
+
+    def __init__(self):
+        self.pause = threading.Event()
+        self.cancel = threading.Event()
+
+    def stop_requested(self) -> bool:
+        return self.pause.is_set() or self.cancel.is_set()
+
+    def reason(self) -> str | None:
+        if self.cancel.is_set():
+            return "cancel"
+        if self.pause.is_set():
+            return "pause"
+        return None
+
+
+def _check_control(control: JobControl | None) -> None:
+    if control is None:
+        return
+    if control.cancel.is_set():
+        raise JobInterrupted("cancel")
+    if control.pause.is_set():
+        raise JobInterrupted("pause")
+
+
+def _clean_folder_name(name) -> str:
+    if not isinstance(name, str):
+        raise ValueError("文件夹名称必须是字符串")
+    clean = re.sub(r"\s+", " ", name).strip()
+    if not clean:
+        raise ValueError("文件夹名称不能为空")
+    if len(clean) > 40:
+        raise ValueError("文件夹名称不能超过 40 个字符")
+    return clean
 
 
 def _write_json_atomic(path: Path, data: dict) -> None:
@@ -45,16 +88,25 @@ def _project_root() -> Path:
 
 
 class JobManager:
-    """Persisted job store plus a small background executor."""
+    """Persisted job/folder store plus controllable background workers."""
 
     def __init__(self, max_workers: int = 2, print_logs: bool = False):
         config.ensure_dirs()
         self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
         self._jobs: dict[str, dict] = {}
-        self._executor: ThreadPoolExecutor | None = None
         self._max_workers = max(1, int(max_workers))
         self.print_logs = print_logs
+        self._pending: list[str] = []
+        self._running: set[str] = set()
+        self._controls: dict[str, JobControl] = {}
+        self._workers: list[threading.Thread] = []
+        self._workers_started = False
+        self._folders_path = config.DATA_DIR / "folders.json"
+        self._folders: list[dict] = []
+        self._load_folders()
         self._load_existing()
+        self._normalize_job_folders()
         self._restore_prompt_snapshot()
 
     # --------------------------------------------------------------- startup
@@ -83,6 +135,8 @@ class JobManager:
                 job["status"] = "failed"
                 job["message"] = "失败"
                 job["error"] = "服务上次关闭时任务被中断，请点击“重新生成”。"
+                job["pause_requested"] = False
+                job["cancel_requested"] = False
                 job["updated_at"] = config.now_iso()
                 try:
                     _write_json_atomic(jf, job)
@@ -90,12 +144,89 @@ class JobManager:
                     pass
             self._jobs[job["id"]] = job
 
-    def _executor_handle(self) -> ThreadPoolExecutor:
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(
-                max_workers=self._max_workers, thread_name_prefix="paperread"
+    def _load_folders(self) -> None:
+        try:
+            data = json.loads(self._folders_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        raw = data.get("folders") if isinstance(data, dict) else data
+        if not isinstance(raw, list):
+            return
+        folders: list[dict] = []
+        seen_ids: set[str] = set()
+        seen_names: set[str] = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            folder_id = str(item.get("id") or "").strip()
+            name = re.sub(r"\s+", " ", str(item.get("name") or "")).strip()
+            if not FOLDER_ID_RE.match(folder_id) or not name or len(name) > 40:
+                continue
+            if folder_id in seen_ids or name.casefold() in seen_names:
+                continue
+            seen_ids.add(folder_id)
+            seen_names.add(name.casefold())
+            folders.append({
+                "id": folder_id,
+                "name": name,
+                "created_at": str(item.get("created_at") or config.now_iso()),
+            })
+        self._folders = folders
+
+    def _save_folders_locked(self) -> None:
+        _write_json_atomic(self._folders_path, {"folders": self._folders})
+
+    def _normalize_job_folders(self) -> None:
+        valid = {f["id"] for f in self._folders}
+        with self._lock:
+            for job in self._jobs.values():
+                folder_id = job.get("folder_id")
+                if folder_id not in valid:
+                    job["folder_id"] = None
+
+    def _ensure_workers_locked(self) -> None:
+        if self._workers_started:
+            return
+        self._workers_started = True
+        for index in range(self._max_workers):
+            thread = threading.Thread(
+                target=self._worker_loop,
+                name=f"paperread-worker-{index + 1}",
+                daemon=True,
             )
-        return self._executor
+            thread.start()
+            self._workers.append(thread)
+
+    def _enqueue_locked(self, job_id: str) -> None:
+        job = self._jobs.get(job_id)
+        if job is None or job.get("status") != "queued":
+            return
+        if job_id in self._pending or job_id in self._running:
+            return
+        self._ensure_workers_locked()
+        self._pending.append(job_id)
+        self._cond.notify()
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._pending:
+                    self._cond.wait()
+                job_id = self._pending.pop(0)
+                job = self._jobs.get(job_id)
+                if job is None or job.get("status") != "queued" or job_id in self._running:
+                    continue
+                control = JobControl()
+                self._running.add(job_id)
+                self._controls[job_id] = control
+            try:
+                self._run_wrapped(job_id, control)
+            finally:
+                with self._cond:
+                    self._running.discard(job_id)
+                    if self._controls.get(job_id) is control:
+                        self._controls.pop(job_id, None)
+                    self._cond.notify_all()
 
     # ------------------------------------------------------------- accessors
     def _run_dir(self, job_id: str) -> Path:
@@ -118,8 +249,13 @@ class JobManager:
             "title",
             "duration_s",
             "figure_count",
+            "folder_id",
+            "pause_requested",
+            "cancel_requested",
         )
         out = {k: job.get(k) for k in keys}
+        out["pause_requested"] = bool(job.get("pause_requested"))
+        out["cancel_requested"] = bool(job.get("cancel_requested"))
         out["figure_count"] = len(job.get("figures") or [])
         return out
 
@@ -128,6 +264,75 @@ class JobManager:
             jobs = [self._summary(j) for j in self._jobs.values()]
         jobs.sort(key=lambda j: (j.get("created_at") or "", j.get("id") or ""), reverse=True)
         return jobs
+
+    # --------------------------------------------------------------- folders
+    def list_folders(self) -> list[dict]:
+        with self._lock:
+            return copy.deepcopy(self._folders)
+
+    def _new_folder_id_locked(self) -> str:
+        existing = {f.get("id") for f in self._folders}
+        while True:
+            fid = "f-" + secrets.token_hex(4)
+            if fid not in existing:
+                return fid
+
+    def create_folder(self, name) -> dict:
+        clean = _clean_folder_name(name)
+        with self._cond:
+            if any(f["name"].casefold() == clean.casefold() for f in self._folders):
+                raise ValueError("已存在同名文件夹")
+            folder = {
+                "id": self._new_folder_id_locked(),
+                "name": clean,
+                "created_at": config.now_iso(),
+            }
+            self._folders.append(folder)
+            self._save_folders_locked()
+            return copy.deepcopy(folder)
+
+    def rename_folder(self, folder_id: str, name) -> dict:
+        clean = _clean_folder_name(name)
+        with self._cond:
+            folder = next((f for f in self._folders if f["id"] == folder_id), None)
+            if folder is None:
+                raise KeyError("文件夹不存在")
+            if any(
+                f["id"] != folder_id and f["name"].casefold() == clean.casefold()
+                for f in self._folders
+            ):
+                raise ValueError("已存在同名文件夹")
+            if folder["name"] != clean:
+                folder["name"] = clean
+                self._save_folders_locked()
+            return copy.deepcopy(folder)
+
+    def delete_folder(self, folder_id: str) -> None:
+        with self._cond:
+            folder = next((f for f in self._folders if f["id"] == folder_id), None)
+            if folder is None:
+                raise KeyError("文件夹不存在")
+            self._folders = [f for f in self._folders if f["id"] != folder_id]
+            self._save_folders_locked()
+            affected = [
+                job_id for job_id, job in self._jobs.items()
+                if job.get("folder_id") == folder_id
+            ]
+            for job_id in affected:
+                self._mutate(job_id, folder_id=None)
+
+    def move_job(self, job_id: str, folder_id: str | None) -> dict:
+        with self._cond:
+            if job_id not in self._jobs:
+                raise KeyError("任务不存在")
+            if folder_id in ("", "none", "null"):
+                folder_id = None
+            if folder_id is not None:
+                if not isinstance(folder_id, str):
+                    raise ValueError("文件夹不存在")
+                if not any(f["id"] == folder_id for f in self._folders):
+                    raise ValueError("文件夹不存在")
+            return self._mutate(job_id, folder_id=folder_id)
 
     def get(self, job_id: str) -> dict:
         with self._lock:
@@ -160,6 +365,117 @@ class JobManager:
                     fh.write(line + "\n")
         except Exception:
             pass
+
+    # -------------------------------------------------------------- controls
+    def pause_job(self, job_id: str) -> dict:
+        with self._cond:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError("任务不存在")
+            status = job.get("status")
+            control = self._controls.get(job_id)
+            if status == "paused":
+                return copy.deepcopy(job)
+            if control is not None:
+                if control.cancel.is_set():
+                    raise ValueError("任务正在取消，不能暂停")
+                control.pause.set()
+                return self._mutate(
+                    job_id,
+                    pause_requested=True,
+                    message="正在暂停：等待当前步骤停止…",
+                )
+            if status == "queued":
+                try:
+                    self._pending.remove(job_id)
+                except ValueError:
+                    pass
+                return self._mutate(
+                    job_id,
+                    status="paused",
+                    message="已暂停，可点击“继续”",
+                    pause_requested=False,
+                    cancel_requested=False,
+                )
+            raise ValueError("当前任务不能暂停")
+
+    def resume_job(self, job_id: str) -> dict:
+        with self._cond:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError("任务不存在")
+            if job_id in self._running:
+                self._cond.wait_for(lambda: job_id not in self._running, timeout=3.0)
+                job = self._jobs.get(job_id)
+                if job is None:
+                    raise KeyError("任务不存在")
+                if job_id in self._running:
+                    raise ValueError("任务正在停止，请稍后再试")
+            if job.get("status") != "paused":
+                raise ValueError("只有已暂停的任务可以继续")
+            updated = self._mutate(
+                job_id,
+                status="queued",
+                message="排队中…",
+                progress=2,
+                error="",
+                pause_requested=False,
+                cancel_requested=False,
+                duration_s=None,
+            )
+            self._enqueue_locked(job_id)
+            return copy.deepcopy(updated)
+
+    def cancel_job(self, job_id: str) -> dict:
+        with self._cond:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError("任务不存在")
+            status = job.get("status")
+            control = self._controls.get(job_id)
+            if status == "canceled":
+                return copy.deepcopy(job)
+            if control is not None:
+                control.cancel.set()
+                control.pause.clear()
+                return self._mutate(
+                    job_id,
+                    cancel_requested=True,
+                    pause_requested=False,
+                    message="正在取消：等待当前步骤停止…",
+                )
+            if status == "queued":
+                try:
+                    self._pending.remove(job_id)
+                except ValueError:
+                    pass
+                return self._mutate(
+                    job_id,
+                    status="canceled",
+                    message="已取消",
+                    error="",
+                    pause_requested=False,
+                    cancel_requested=False,
+                )
+            if status in ACTIVE_STATUSES:
+                return self._mutate(
+                    job_id,
+                    status="canceled",
+                    message="已取消",
+                    error="",
+                    pause_requested=False,
+                    cancel_requested=False,
+                )
+            if status == "paused":
+                return self._mutate(
+                    job_id,
+                    status="canceled",
+                    message="已取消",
+                    error="",
+                    pause_requested=False,
+                    cancel_requested=False,
+                )
+            raise ValueError("任务已经结束，不能取消")
 
     # --------------------------------------------------------------- creation
     def _new_id(self) -> str:
@@ -200,12 +516,13 @@ class JobManager:
             "usage": {},
             "finish_reason": "",
             "duration_s": None,
+            "folder_id": None,
         }
-        with self._lock:
+        with self._cond:
             self._jobs[rid] = job
             _write_json_atomic(run_dir / "job.json", job)
-        if submit:
-            self._executor_handle().submit(self._run_wrapped, rid)
+            if submit:
+                self._enqueue_locked(rid)
         return copy.deepcopy(job)
 
     def create_run_from_path(self, pdf_path: str | Path, filename: str | None = None, submit: bool = True) -> dict:
@@ -220,29 +537,102 @@ class JobManager:
             raise ValueError("找不到原始 PDF，无法重新生成")
         return self.create_run_from_bytes(src.read_bytes(), job.get("filename") or "论文.pdf")
 
+    def delete_job(self, job_id: str) -> None:
+        run_dir = self._run_dir(job_id)
+        with self._cond:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError("任务不存在")
+            if (
+                job.get("status") in ACTIVE_STATUSES
+                or job_id in self._running
+                or job_id in self._pending
+            ):
+                raise ValueError("任务正在运行或排队，请先暂停或取消后再删除")
+            self._jobs.pop(job_id, None)
+            try:
+                self._pending.remove(job_id)
+            except ValueError:
+                pass
+        try:
+            if run_dir.exists():
+                shutil.rmtree(run_dir)
+        except OSError as exc:
+            with self._cond:
+                self._jobs[job_id] = job
+            raise ValueError(f"删除论文文件失败：{exc}") from exc
+
     # ------------------------------------------------------------------- run
-    def _run_wrapped(self, job_id: str) -> None:
+    def _finish_interrupted(self, job_id: str, control: JobControl, t0: float) -> None:
+        elapsed = round(time.time() - t0, 1)
+        if control.reason() == "cancel":
+            self.log(job_id, "任务已取消")
+            self._mutate(
+                job_id,
+                status="canceled",
+                message="已取消",
+                error="",
+                pause_requested=False,
+                cancel_requested=False,
+                duration_s=elapsed,
+            )
+        else:
+            self.log(job_id, "任务已暂停")
+            self._mutate(
+                job_id,
+                status="paused",
+                message="已暂停，可点击“继续”",
+                error="",
+                pause_requested=False,
+                cancel_requested=False,
+                duration_s=elapsed,
+            )
+
+    def _run_wrapped(self, job_id: str, control: JobControl | None = None) -> None:
+        control = control or JobControl()
         t0 = time.time()
         try:
-            self._run(job_id, t0)
+            if control.reason():
+                raise JobInterrupted(control.reason())
+            self._run(job_id, control, t0)
+        except (JobInterrupted, DeepSeekInterrupted):
+            self._finish_interrupted(job_id, control, t0)
         except (PipelineError, DeepSeekError) as exc:
+            if control.reason():
+                self._finish_interrupted(job_id, control, t0)
+                return
             self.log(job_id, f"任务失败：{exc}")
-            self._mutate(job_id, status="failed", message="失败", error=str(exc))
+            self._mutate(
+                job_id,
+                status="failed",
+                message="失败",
+                error=str(exc),
+                pause_requested=False,
+                cancel_requested=False,
+                duration_s=round(time.time() - t0, 1),
+            )
         except Exception as exc:  # unexpected
+            if control.reason():
+                self._finish_interrupted(job_id, control, t0)
+                return
             self.log(job_id, "内部错误：\n" + traceback.format_exc())
             self._mutate(
                 job_id,
                 status="failed",
                 message="失败",
                 error=f"内部错误：{type(exc).__name__}: {exc}",
+                pause_requested=False,
+                cancel_requested=False,
+                duration_s=round(time.time() - t0, 1),
             )
 
-    def _run(self, job_id: str, t0: float) -> None:
+    def _run(self, job_id: str, control: JobControl, t0: float) -> None:
         cfg = config.load_config()
         run_dir = self._run_dir(job_id)
         source = run_dir / "source.pdf"
         if not source.exists():
             raise PipelineError("找不到源 PDF")
+        _check_control(control)
         self.log(job_id, f"开始处理 {self.get(job_id).get('filename')}")
 
         # 1) local extraction
@@ -281,6 +671,7 @@ class JobManager:
             progress=22,
         )
         self.log(job_id, f"本地解析完成：{len(text)} 字符文本，{len(figures)} 张图，封面 {'有' if cover else '无'}")
+        _check_control(control)
 
         # 2) prompt + API
         api_key = config.get_api_key()
@@ -292,6 +683,7 @@ class JobManager:
         except OSError as exc:
             raise PipelineError(f"读取 prompt 失败：{exc}") from exc
 
+        _check_control(control)
         client = DeepSeekClient(api_key, cfg, log_fn=lambda msg: self.log(job_id, msg))
         file_id = None
         try:
@@ -302,6 +694,7 @@ class JobManager:
                 progress=35,
             )
             file_id = client.upload_pdf(source, expires_seconds=int(cfg.get("file_expires_seconds", 86400)))
+            _check_control(control)
             effort = cfg.get("reasoning_effort", "high") if cfg.get("thinking", True) else "off"
             self._mutate(
                 job_id,
@@ -309,7 +702,9 @@ class JobManager:
                 message=f"{cfg.get('model', 'deepseek-flash')} 正在阅读论文并撰写（思考强度 {effort}，通常 1–3 分钟）…",
                 progress=50,
             )
-            result = client.generate(prompt_text, contract_text, file_id)
+            result = client.generate(
+                prompt_text, contract_text, file_id, should_stop=control.stop_requested
+            )
         finally:
             if file_id:
                 try:
@@ -318,6 +713,7 @@ class JobManager:
                     pass
 
         # 3) validate + save
+        _check_control(control)
         self._mutate(job_id, status="finalizing", message="校验栏目与版式…", progress=92)
         raw = result["content"].strip() + "\n"
         (run_dir / "article_raw.txt").write_text(raw, encoding="utf-8")
@@ -345,11 +741,13 @@ class JobManager:
             usage=result.get("usage") or {},
             finish_reason=result.get("finish_reason") or "",
             duration_s=duration,
+            pause_requested=False,
+            cancel_requested=False,
         )
         self.log(job_id, f"生成完成，用时 {duration}s，输出 {len(raw)} 字符")
 
     def run_sync(self, job_id: str) -> dict:
-        self._run_wrapped(job_id)
+        self._run_wrapped(job_id, JobControl())
         return self.get(job_id)
 
     # --------------------------------------------------------------- markdown

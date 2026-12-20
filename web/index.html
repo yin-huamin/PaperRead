@@ -30,11 +30,14 @@
   <section id="view-workbench" class="view active">
     <aside class="sidebar">
       <div class="sidebar-head">
-        <span class="sidebar-title">处理记录</span>
-        <button id="newRunBtn" class="btn btn-ghost btn-sm" type="button">＋ 新文章</button>
+        <span class="sidebar-title">论文目录</span>
+        <div class="sidebar-actions">
+          <button id="newFolderBtn" class="btn btn-ghost btn-sm" type="button" title="新建文件夹">＋ 文件夹</button>
+          <button id="newRunBtn" class="btn btn-ghost btn-sm" type="button" title="上传论文">＋ 论文</button>
+        </div>
       </div>
       <div id="runList" class="run-list"></div>
-      <div class="sidebar-foot">所有文件保存在本机 <code>data/</code>；不上传公众号。</div>
+      <div class="sidebar-foot">论文与产物保存在本地 data/runs/&lt;任务ID&gt;/<br>删除论文会同时删除对应文件。</div>
     </aside>
     <div class="main">
       <section id="emptyState" class="empty-state">
@@ -61,6 +64,9 @@
             </div>
           </div>
           <div class="job-actions">
+            <button id="pauseBtn" class="btn btn-ghost" type="button" hidden>暂停</button>
+            <button id="resumeBtn" class="btn btn-ghost" type="button" hidden>继续</button>
+            <button id="cancelTaskBtn" class="btn btn-ghost" type="button" hidden>取消任务</button>
             <button id="regenBtn" class="btn btn-ghost" type="button" hidden>重新生成</button>
             <button id="downloadHtmlBtn" class="btn btn-ghost" type="button" hidden>下载 HTML</button>
             <a id="downloadImagesBtn" class="btn btn-ghost" href="#" hidden>下载图片包</a>
@@ -77,6 +83,7 @@
           <div id="progressSteps" class="progress-steps"></div>
         </div>
         <div id="jobError" class="alert alert-error" hidden></div>
+        <div id="jobNotice" class="alert alert-info" hidden></div>
         <div id="jobWarnings" class="alert alert-warn" hidden></div>
 
         <div id="workspace" class="workspace" hidden>
@@ -258,6 +265,7 @@
   </div>
 </div>
 
+<div id="itemMenu" class="item-menu" role="menu" hidden></div>
 <div id="toast" class="toast" role="status" hidden></div>
 <script src="/assets/app.js"></script>
 </body>

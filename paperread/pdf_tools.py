@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import re
+from collections import Counter
 from pathlib import Path
 
 try:  # PyMuPDF >= 1.24 exposes the pymupdf module name as well
@@ -15,9 +16,12 @@ CAPTION_RE = re.compile(r"^\s*(Fig\.?|Figure)\s*(\d+)\s*[|.:]", re.IGNORECASE)
 
 TOP_BAND_RATIO = 0.055
 BOTTOM_BAND_RATIO = 0.95
-SEED_GAP = 65.0          # max gap between a figure's bottom and its caption's top
-CHAIN_GAP = 24.0         # max gap between graphic elements that belong together
-LABEL_MARGIN = 12.0      # how far figure labels may sit outside the graphics bbox
+BODY_MIN_CHARS = 70       # body text blocks are longer than figure labels
+BODY_SIZE_TOLERANCE = 0.9  # body text uses the document's dominant font size
+SEED_GAP = 90.0           # max gap between a figure's edge and its caption
+LABEL_MARGIN = 12.0       # how far figure labels may sit outside the graphics bbox
+LABEL_MAX_CHARS = 130     # labels larger than this are treated as body text
+PAD = 3.0
 
 
 class FigureExtractionError(RuntimeError):
@@ -34,12 +38,6 @@ def extract_text(pdf_path: str | Path) -> str:
         return "".join(parts)
     finally:
         doc.close()
-
-
-def _inside_content_band(r, page) -> bool:
-    top_limit = page.rect.height * TOP_BAND_RATIO
-    bottom_limit = page.rect.height * BOTTOM_BAND_RATIO
-    return r.y1 >= top_limit and r.y0 <= bottom_limit
 
 
 def _graphics_elements(page) -> list:
@@ -85,56 +83,92 @@ def _graphics_elements(page) -> list:
     return elements
 
 
-def _cluster_graphics(caption_top: float, caption_bottom: float, elements: list):
-    """Find the graphic cluster directly above (or below) a caption."""
-    above = [r for r in elements if r.y1 <= caption_top + 1.5]
-    above.sort(key=lambda r: r.y1, reverse=True)
-    cluster = None
-    for r in above:
-        if cluster is None:
-            if caption_top - r.y1 > SEED_GAP:
-                break
-            cluster = fitz.Rect(r)
-        else:
-            if r.y1 >= cluster.y0 - CHAIN_GAP:
-                cluster |= r
-            else:
-                break
-    if cluster is not None:
-        return cluster, "above"
-
-    # Fallback: some journals put captions above the figure
-    below = [r for r in elements if r.y0 >= caption_bottom - 1.5]
-    below.sort(key=lambda r: r.y0)
-    cluster = None
-    for r in below:
-        if cluster is None:
-            if r.y0 - caption_bottom > SEED_GAP:
-                break
-            cluster = fitz.Rect(r)
-        else:
-            if r.y0 <= cluster.y1 + CHAIN_GAP:
-                cluster |= r
-            else:
-                break
-    if cluster is not None:
-        return cluster, "below"
-    return None, None
+def _norm_text(text: str | None) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
 
 
-def _expand_with_labels(cluster, blocks, caption_top: float, top_limit: float):
-    """Grow the box for short figure labels that sit just outside the graphics."""
-    rect = fitz.Rect(cluster)
+def _page_blocks(page):
+    """Extract text blocks with bboxes and dominant font sizes.
+
+    Returns (blocks, size_counts). Font sizes are rounded to 0.5 pt and counted
+    per non-whitespace character so the document's body font can be inferred.
+    """
+    blocks: list[dict] = []
+    size_counts: Counter = Counter()
+    try:
+        data = page.get_text("dict", sort=True)
+    except TypeError:  # older PyMuPDF
+        data = page.get_text("dict")
+    for raw in data.get("blocks", []):
+        if raw.get("type") != 0:
+            continue
+        lines = raw.get("lines") or []
+        texts: list[str] = []
+        local_sizes: Counter = Counter()
+        for line in lines:
+            line_text = ""
+            for span in line.get("spans") or []:
+                txt = span.get("text") or ""
+                line_text += txt
+                if txt.strip():
+                    try:
+                        size = round(float(span.get("size") or 0) * 2) / 2
+                    except (TypeError, ValueError):
+                        continue
+                    if not 4 <= size <= 20:
+                        continue
+                    local_sizes[size] += len(txt.strip())
+                    size_counts[size] += len(txt.strip())
+            texts.append(line_text)
+        text = "\n".join(texts)
+        norm = _norm_text(text)
+        if not norm:
+            continue
+        first_line = ""
+        for t in texts:
+            if _norm_text(t):
+                first_line = _norm_text(t)
+                break
+        bbox = fitz.Rect(raw.get("bbox"))
+        blocks.append({
+            "bbox": bbox,
+            "text": text,
+            "norm": norm,
+            "chars": len(norm),
+            "first_line": first_line,
+            "size": local_sizes.most_common(1)[0][0] if local_sizes else 0.0,
+        })
+    blocks.sort(key=lambda b: (b["bbox"].y0, b["bbox"].x0))
+    return blocks, size_counts
+
+
+def _union_rect(rects):
+    rect = fitz.Rect(rects[0])
+    for r in rects[1:]:
+        rect |= r
+    return rect
+
+
+def _is_body_block(block: dict, body_size: float | None) -> bool:
+    if block["chars"] < BODY_MIN_CHARS:
+        return False
+    if body_size is None:
+        return True
+    return abs(block["size"] - body_size) <= BODY_SIZE_TOLERANCE
+
+
+def _expand_labels(rect, blocks, lower_limit: float, upper_limit: float, body_size: float | None):
+    """Grow a figure box for short labels that sit just outside the graphics."""
+    rect = fitz.Rect(rect)
     for _ in range(4):
         changed = False
         for b in blocks:
-            if b[6] != 0:
+            r = b["bbox"]
+            if r.y1 > lower_limit or r.y0 < upper_limit:
                 continue
-            txt = (b[4] or "").strip()
-            if not txt:
+            if b["chars"] > LABEL_MAX_CHARS:
                 continue
-            r = fitz.Rect(b[0], b[1], b[2], b[3])
-            if r.y0 >= caption_top - 2 or r.y1 <= top_limit:
+            if body_size is not None and _is_body_block(b, body_size):
                 continue
             touches = (
                 r.x0 < rect.x1 + LABEL_MARGIN
@@ -144,55 +178,182 @@ def _expand_with_labels(cluster, blocks, caption_top: float, top_limit: float):
             )
             if not touches:
                 continue
-            # Body text is long; figure labels are short.
-            if len(re.sub(r"\s+", " ", txt)) > 70:
-                continue
-            new_rect = rect | r
-            if new_rect != rect:
-                rect = new_rect
+            merged = rect | r
+            if merged != rect:
+                rect = merged
                 changed = True
         if not changed:
             break
     return rect
 
 
-def _find_captions(doc):
-    found = []
-    for pno, page in enumerate(doc):
-        try:
-            blocks = page.get_text("blocks", sort=True)
-        except TypeError:  # older PyMuPDF
-            blocks = page.get_text("blocks")
-        for bi, b in enumerate(blocks):
-            if b[6] != 0:
+def _find_captions(blocks_by_page) -> list[dict]:
+    found: list[dict] = []
+    for pno, blocks in enumerate(blocks_by_page):
+        for block in blocks:
+            first = block["first_line"]
+            if not first:
                 continue
-            txt = (b[4] or "").strip()
-            if not txt:
-                continue
-            first = txt.splitlines()[0].strip()
-            m = CAPTION_RE.match(first)
-            if not m:
+            match = CAPTION_RE.match(first)
+            if not match:
                 continue
             if re.search(r"(extended\s+data|supplementary|supplemental)", first, re.I):
                 continue
-            number = int(m.group(2))
             found.append({
-                "number": number,
+                "number": int(match.group(2)),
                 "page": pno + 1,
                 "page_index": pno,
-                "caption": re.sub(r"\s+", " ", txt).strip(),
-                "block": b,
-                "blocks": blocks,
+                "caption": block["norm"],
+                "block": block,
             })
     return found
 
 
-def extract_figures(pdf_path: str | Path, out_dir: str | Path, dpi: int = 200) -> list[dict]:
-    """Extract main-text figures into out_dir/figures/figN.png.
+def _same_page_figure(page, cap: dict, blocks: list[dict], body_size: float | None):
+    """Find the complete figure on the caption's page.
 
-    Each figure is located by its caption ("Fig. N |", "Figure N.") and the
-    graphic cluster/vector drawing immediately above it is rendered from the
-    page, so both raster and vector figures work.
+    The region reaches from the caption back to the previous body-text block (or
+    the top margin) and includes every vector/raster element in that band, so
+    large gaps between panels never cut the figure short.
+    """
+    cap_box = cap["block"]["bbox"]
+    cap_top, cap_bottom = cap_box.y0, cap_box.y1
+    top_limit = page.rect.height * TOP_BAND_RATIO
+    bottom_limit = page.rect.height * BOTTOM_BAND_RATIO
+    elements = _graphics_elements(page)
+
+    def above() -> fitz.Rect | None:
+        candidates = [r for r in elements if r.y1 <= cap_top + 1.5]
+        if not candidates:
+            return None
+        if cap_top - max(r.y1 for r in candidates) > SEED_GAP:
+            return None
+        top_bound = top_limit
+        for b in blocks:
+            if b["bbox"].y1 <= cap_top + 2 and b["bbox"].y0 >= top_limit and _is_body_block(b, body_size):
+                top_bound = max(top_bound, b["bbox"].y1 + 3)
+        band = [r for r in candidates if r.y1 > top_bound]
+        if not band:
+            return None
+        if cap_top - max(r.y1 for r in band) > SEED_GAP:
+            return None
+        rect = _union_rect(band)
+        rect = _expand_labels(rect, blocks, cap_top - 1.5, top_bound, body_size)
+        return fitz.Rect(rect.x0 - PAD, rect.y0 - PAD, rect.x1 + PAD, min(rect.y1 + PAD, cap_top - 1.5))
+
+    def below() -> fitz.Rect | None:
+        candidates = [r for r in elements if r.y0 >= cap_bottom - 1.5]
+        if not candidates:
+            return None
+        if min(r.y0 for r in candidates) - cap_bottom > SEED_GAP:
+            return None
+        # Captions at the top of a page usually belong to the previous page.
+        if cap_top < page.rect.height * 0.35:
+            return None
+        # If another caption sits below, the graphics belong to that caption.
+        for b in blocks:
+            if b is cap["block"]:
+                continue
+            if b["bbox"].y0 > cap_bottom + 2 and CAPTION_RE.match(b["first_line"]):
+                return None
+        bottom_bound = bottom_limit
+        for b in blocks:
+            if (
+                b["bbox"].y0 >= cap_bottom - 2
+                and b["bbox"].y1 <= bottom_limit
+                and _is_body_block(b, body_size)
+            ):
+                bottom_bound = min(bottom_bound, b["bbox"].y0 - 3)
+        band = [r for r in candidates if r.y0 < bottom_bound]
+        if not band:
+            return None
+        if min(r.y0 for r in band) - cap_bottom > SEED_GAP:
+            return None
+        rect = _union_rect(band)
+        rect = _expand_labels(rect, blocks, bottom_bound, cap_bottom + 1.5, body_size)
+        return fitz.Rect(rect.x0 - PAD, max(rect.y0 - PAD, cap_bottom + 1.5), rect.x1 + PAD, rect.y1 + PAD)
+
+    for finder, label in ((above, "above"), (below, "below")):
+        rect = finder()
+        if rect is not None and rect.width >= 36 and rect.height >= 28:
+            return rect, label
+    return None
+
+
+def _body_free_bands(blocks: list[dict], top_limit: float, bottom_limit: float,
+                     body_size: float | None) -> list[tuple[float, float]]:
+    intervals: list[tuple[float, float]] = []
+    for b in blocks:
+        r = b["bbox"]
+        if r.y1 <= top_limit or r.y0 >= bottom_limit:
+            continue
+        if not _is_body_block(b, body_size):
+            continue
+        intervals.append((max(top_limit, r.y0), min(bottom_limit, r.y1)))
+    intervals.sort()
+    merged: list[tuple[float, float]] = []
+    for y0, y1 in intervals:
+        if merged and y0 <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], y1))
+        else:
+            merged.append((y0, y1))
+    bands: list[tuple[float, float]] = []
+    cursor = top_limit
+    for y0, y1 in merged:
+        if y0 > cursor + 2:
+            bands.append((cursor, y0))
+        cursor = max(cursor, y1)
+    if cursor < bottom_limit - 2:
+        bands.append((cursor, bottom_limit))
+    return bands
+
+
+def _adjacent_page_figure(doc, page_index: int, blocks_by_page, body_size: float | None,
+                          caption_pages: set[int], used_pages: set[int]):
+    """Find the orphaned figure on a page next to its caption.
+
+    Some layouts place a full-page figure on the page before/after the caption.
+    The page is split into vertical bands that contain no body text; the band
+    with the largest graphic area is treated as the figure.
+    """
+    if page_index < 0 or page_index >= doc.page_count:
+        return None
+    if page_index in caption_pages or page_index in used_pages:
+        return None
+    page = doc[page_index]
+    blocks = blocks_by_page[page_index]
+    if any(CAPTION_RE.match(b["first_line"]) for b in blocks):
+        return None
+    elements = _graphics_elements(page)
+    if not elements:
+        return None
+    top_limit = page.rect.height * TOP_BAND_RATIO
+    bottom_limit = page.rect.height * BOTTOM_BAND_RATIO
+    best: tuple[float, fitz.Rect] | None = None
+    for band_top, band_bottom in _body_free_bands(blocks, top_limit, bottom_limit, body_size):
+        if band_bottom - band_top < 60:
+            continue
+        band_elements = [r for r in elements if r.y0 >= band_top - 2 and r.y1 <= band_bottom + 2]
+        if not band_elements:
+            continue
+        rect = _union_rect(band_elements)
+        rect = _expand_labels(rect, blocks, band_bottom, band_top, body_size)
+        rect = fitz.Rect(rect.x0 - PAD, max(rect.y0 - PAD, band_top), rect.x1 + PAD, min(rect.y1 + PAD, band_bottom))
+        if rect.width < 200 or rect.height < 100:
+            continue
+        area = rect.width * rect.height
+        if best is None or area > best[0]:
+            best = (area, rect)
+    return best[1] if best else None
+
+
+def extract_figures(pdf_path: str | Path, out_dir: str | Path, dpi: int = 200) -> list[dict]:
+    """Extract complete main-text figures into out_dir/figures/figN.png.
+
+    Each figure is located by its caption ("Fig. N |", "Figure N."). The whole
+    figure band is rendered: raster images, vector drawings, and labels. When a
+    caption sits on the page next to its figure (common in Nature "Article in
+    Press" PDFs), the adjacent page is searched for the orphaned figure.
     """
     pdf_path = Path(pdf_path)
     out_dir = Path(out_dir)
@@ -203,42 +364,56 @@ def extract_figures(pdf_path: str | Path, out_dir: str | Path, dpi: int = 200) -
     results: list[dict] = []
     seen: set[int] = set()
     try:
-        captions = _find_captions(doc)
-        captions.sort(key=lambda c: (c["page_index"], c["block"][1]))
+        blocks_by_page = []
+        size_counts: Counter = Counter()
+        for page in doc:
+            blocks, counts = _page_blocks(page)
+            blocks_by_page.append(blocks)
+            size_counts.update(counts)
+        body_size = size_counts.most_common(1)[0][0] if size_counts else None
+
+        captions = _find_captions(blocks_by_page)
+        captions.sort(key=lambda c: (c["number"], c["page_index"], c["block"]["bbox"].y0))
+        caption_pages = {c["page_index"] for c in captions}
+        used_adjacent: set[int] = set()
+
         for cap in captions:
             number = cap["number"]
             if number in seen:
                 continue
-            page = doc[cap["page_index"]]
-            blocks = cap["blocks"]
-            cap_block = cap["block"]
-            cap_top = float(cap_block[1])
-            cap_bottom = float(cap_block[3])
-            top_limit = page.rect.height * TOP_BAND_RATIO
-
-            elements = _graphics_elements(page)
-            cluster, where = _cluster_graphics(cap_top, cap_bottom, elements)
-            if cluster is None:
+            caption_page = doc[cap["page_index"]]
+            caption_box = cap["block"]["bbox"]
+            found = _same_page_figure(caption_page, cap, blocks_by_page[cap["page_index"]], body_size)
+            figure_index = cap["page_index"]
+            if found is not None:
+                rect, _ = found
+            else:
+                rect = None
+                height = caption_page.rect.height
+                if caption_box.y0 < height * 0.35:
+                    directions = (-1,)
+                elif caption_box.y1 > height * 0.65:
+                    directions = (1,)
+                else:
+                    directions = (-1, 1)
+                for direction in directions:
+                    candidate_index = cap["page_index"] + direction
+                    candidate = _adjacent_page_figure(
+                        doc, candidate_index, blocks_by_page, body_size,
+                        caption_pages, used_adjacent,
+                    )
+                    if candidate is not None:
+                        rect = candidate
+                        figure_index = candidate_index
+                        used_adjacent.add(candidate_index)
+                        break
+            if rect is None:
                 continue
 
-            if where == "above":
-                cluster = _expand_with_labels(cluster, blocks, cap_top, top_limit)
-            # pad, but never include the caption
-            pad = 3.0
-            rect = fitz.Rect(
-                cluster.x0 - pad,
-                cluster.y0 - pad,
-                cluster.x1 + pad,
-                cluster.y1 + pad,
-            )
-            if where == "above":
-                rect.y1 = min(rect.y1, cap_top - 1.5)
-            else:
-                rect.y0 = max(rect.y0, cap_bottom + 1.5)
+            page = doc[figure_index]
             rect = rect & page.rect
             if rect.width < 36 or rect.height < 28:
                 continue
-
             zoom = dpi / 72.0
             try:
                 pix = page.get_pixmap(clip=rect, matrix=fitz.Matrix(zoom, zoom), alpha=False)
@@ -253,7 +428,7 @@ def extract_figures(pdf_path: str | Path, out_dir: str | Path, dpi: int = 200) -
             seen.add(number)
             results.append({
                 "number": number,
-                "page": cap["page"],
+                "page": figure_index + 1,
                 "file": f"figures/{filename}",
                 "width": int(pix.width),
                 "height": int(pix.height),

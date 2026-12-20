@@ -17,6 +17,10 @@ class DeepSeekError(RuntimeError):
         self.status = status
 
 
+class DeepSeekInterrupted(RuntimeError):
+    """The user paused or cancelled an in-flight generation."""
+
+
 def _error_text(resp: requests.Response, where: str) -> str:
     detail = ""
     try:
@@ -126,7 +130,8 @@ class DeepSeekClient:
         return False
 
     # ------------------------------------------------------------------- chat
-    def generate(self, prompt_text: str, contract_text: str, file_id: str) -> dict:
+    def generate(self, prompt_text: str, contract_text: str, file_id: str,
+                 should_stop: Callable[[], bool] | None = None) -> dict:
         user_text = compose_generation_text(prompt_text, contract_text)
         payload = {
             "model": self.model,
@@ -141,13 +146,15 @@ class DeepSeekClient:
             ],
             "thinking": {"type": "enabled" if self.cfg.get("thinking", True) else "disabled"},
             "max_tokens": int(self.cfg.get("max_tokens", 32768)),
-            "stream": False,
+            "stream": True,
         }
         if self.cfg.get("thinking", True):
             payload["reasoning_effort"] = str(self.cfg.get("reasoning_effort", "high"))
 
         last_error: Exception | None = None
         for attempt in range(1, 3):
+            if should_stop and should_stop():
+                raise DeepSeekInterrupted("generation stopped")
             t0 = time.time()
             try:
                 self.log_fn(
@@ -157,6 +164,7 @@ class DeepSeekClient:
                     self.base_url + "/chat/completions",
                     json=payload,
                     timeout=(30, 1800),
+                    stream=True,
                 )
             except requests.RequestException as exc:
                 last_error = exc
@@ -166,37 +174,83 @@ class DeepSeekClient:
                     continue
                 raise DeepSeekError(f"调用模型失败：{exc}") from exc
 
-            elapsed = time.time() - t0
-            self.log_fn(f"模型返回 HTTP {resp.status_code}，用时 {elapsed:.1f}s")
-            if resp.status_code != 200:
-                err = DeepSeekError(_error_text(resp, "生成文章"), resp.status_code)
-                if _is_transient(resp) and attempt < 2:
-                    last_error = err
-                    time.sleep(RETRY_DELAYS[0])
-                    continue
-                raise err
             try:
-                data = resp.json()
-                choice = (data.get("choices") or [{}])[0]
-                message = choice.get("message") or {}
-                content = (message.get("content") or "").strip()
-                finish_reason = choice.get("finish_reason")
+                elapsed = time.time() - t0
+                self.log_fn(f"模型返回 HTTP {resp.status_code}，用时 {elapsed:.1f}s")
+                if resp.status_code != 200:
+                    err = DeepSeekError(_error_text(resp, "生成文章"), resp.status_code)
+                    if _is_transient(resp) and attempt < 2:
+                        last_error = err
+                        time.sleep(RETRY_DELAYS[0])
+                        continue
+                    raise err
+
+                content_parts: list[str] = []
+                usage: dict = {}
+                finish_reason = None
+                model = self.model
+                self.log_fn("开始接收模型流式输出…")
+                for raw in resp.iter_lines(decode_unicode=True):
+                    if should_stop and should_stop():
+                        raise DeepSeekInterrupted("generation stopped")
+                    if not raw:
+                        continue
+                    line = raw.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_text = line[5:].strip()
+                    if data_text == "[DONE]":
+                        break
+                    try:
+                        data = json.loads(data_text)
+                    except ValueError:
+                        continue
+                    if data.get("usage"):
+                        usage = data.get("usage") or {}
+                    if data.get("model"):
+                        model = data["model"]
+                    for choice in data.get("choices") or []:
+                        delta = choice.get("delta") or {}
+                        piece = delta.get("content")
+                        if piece:
+                            content_parts.append(piece)
+                        if choice.get("finish_reason"):
+                            finish_reason = choice.get("finish_reason")
+                if should_stop and should_stop():
+                    raise DeepSeekInterrupted("generation stopped")
+                content = "".join(content_parts).strip()
                 if not content:
                     raise DeepSeekError(
                         f"模型没有返回正文（finish_reason={finish_reason}）"
                     )
+                elapsed = time.time() - t0
+                self.log_fn(f"模型输出完成，用时 {elapsed:.1f}s，正文 {len(content)} 字符")
                 return {
                     "content": content,
-                    "reasoning_content": message.get("reasoning_content") or "",
+                    "reasoning_content": "",
                     "finish_reason": finish_reason,
-                    "usage": data.get("usage") or {},
-                    "model": data.get("model") or self.model,
+                    "usage": usage,
+                    "model": model,
                     "elapsed_s": round(elapsed, 1),
                 }
+            except DeepSeekInterrupted:
+                raise
             except DeepSeekError:
                 raise
+            except requests.RequestException as exc:
+                last_error = exc
+                self.log_fn(f"接收模型输出时网络异常：{type(exc).__name__}")
+                if attempt < 2:
+                    time.sleep(RETRY_DELAYS[0])
+                    continue
+                raise DeepSeekError(f"调用模型失败：{exc}") from exc
             except Exception as exc:
                 raise DeepSeekError(f"解析模型响应失败：{exc}") from exc
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
         if last_error:
             raise DeepSeekError(f"生成文章失败：{last_error}")
         raise DeepSeekError("生成文章失败")

@@ -14,6 +14,8 @@ const STATUS_LABELS = {
   finalizing: '校验版式',
   done: '已完成',
   failed: '失败',
+  paused: '已暂停',
+  canceled: '已取消',
 };
 const ACTIVE = new Set(['queued', 'parsing', 'uploading', 'generating', 'finalizing']);
 const STEP_ORDER = ['queued', 'parsing', 'uploading', 'generating', 'finalizing', 'done'];
@@ -26,6 +28,8 @@ const PROGRESS_STEPS = [
 
 const state = {
   runs: [],
+  folders: [],
+  collapsedFolders: new Set(),
   currentId: null,
   job: null,
   markdown: '',
@@ -170,34 +174,259 @@ function setView(view) {
 }
 
 /* -------------------------------------------------------------- run list */
+function folderKey(folderId) { return folderId || '__uncat__'; }
+
+function readCollapsedFolders() {
+  try {
+    const raw = localStorage.getItem('paperread.collapsedFolders');
+    const parsed = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(parsed) ? parsed : []);
+  } catch (_) {
+    return new Set();
+  }
+}
+
+function persistCollapsedFolders() {
+  try {
+    localStorage.setItem('paperread.collapsedFolders', JSON.stringify([...state.collapsedFolders]));
+  } catch (_) { /* ignore */ }
+}
+
+function renderRunItem(r) {
+  const title = r.title || r.filename || '未命名';
+  const active = r.id === state.currentId ? ' active' : '';
+  return `<div class="run-item${active}" role="button" tabindex="0" data-run-id="${escapeHtml(r.id)}" aria-label="打开 ${escapeHtml(title)}">
+    <span class="run-dot status-${escapeHtml(r.status || '')}"></span>
+    <span class="run-text">
+      <span class="run-name">${escapeHtml(title)}</span>
+      <span class="run-sub">${escapeHtml(r.filename || '')} · ${escapeHtml(fmtTime(r.created_at))}</span>
+    </span>
+    <span class="run-status">${escapeHtml(statusLabel(r.status))}</span>
+    <button class="run-more" type="button" data-run-menu="${escapeHtml(r.id)}" title="更多操作" aria-label="更多操作">⋯</button>
+  </div>`;
+}
+
+function renderFolderBlock(folderId, name, runs, isReal) {
+  const key = folderKey(folderId);
+  const collapsed = state.collapsedFolders.has(key);
+  const children = runs.length
+    ? runs.map(renderRunItem).join('')
+    : '<div class="folder-empty">空文件夹</div>';
+  return `<div class="folder-block" data-folder-block="${escapeHtml(key)}">
+    <div class="folder-head">
+      <button class="folder-toggle" type="button" data-folder-toggle="${escapeHtml(key)}" aria-expanded="${collapsed ? 'false' : 'true'}">
+        <span class="folder-caret">${collapsed ? '▸' : '▾'}</span>
+        <span class="folder-name">${escapeHtml(name)}</span>
+        <span class="folder-count">${runs.length}</span>
+      </button>
+      ${isReal ? `<button class="folder-more" type="button" data-folder-menu="${escapeHtml(folderId)}" title="文件夹操作" aria-label="文件夹操作">⋯</button>` : ''}
+    </div>
+    <div class="folder-children"${collapsed ? ' hidden' : ''}>${children}</div>
+  </div>`;
+}
+
 function renderRunList() {
   const container = $('runList');
-  if (!state.runs.length) {
-    container.innerHTML = '<div class="run-empty">还没有记录。把第一篇 PDF 拖进来，或点右上角“新文章”。</div>';
+  if (!state.runs.length && !state.folders.length) {
+    container.innerHTML = '<div class="run-empty">还没有论文。把 PDF 拖进来，或点右上角“＋ 论文”。</div>';
     return;
   }
-  container.innerHTML = state.runs.map((r) => {
-    const title = r.title || r.filename || '未命名';
-    const active = r.id === state.currentId ? ' active' : '';
-    return `<button class="run-item${active}" type="button" data-run-id="${escapeHtml(r.id)}">
-      <span class="run-dot status-${escapeHtml(r.status || '')}"></span>
-      <span class="run-text">
-        <span class="run-name">${escapeHtml(title)}</span>
-        <span class="run-sub">${escapeHtml(r.filename || '')} · ${escapeHtml(fmtTime(r.created_at))}</span>
-      </span>
-      <span class="run-status">${escapeHtml(statusLabel(r.status))}</span>
-    </button>`;
-  }).join('');
+  const known = new Set(state.folders.map((f) => f.id));
+  const groups = state.folders.map((folder) => renderFolderBlock(
+    folder.id,
+    folder.name,
+    state.runs.filter((r) => r.folder_id === folder.id),
+    true,
+  ));
+  const uncategorized = state.runs.filter((r) => !r.folder_id || !known.has(r.folder_id));
+  if (uncategorized.length) {
+    groups.push(renderFolderBlock('', '未分类', uncategorized, false));
+  }
+  container.innerHTML = groups.join('');
 }
 
 async function refreshRuns() {
   try {
     const data = await api('/api/runs');
     state.runs = data.runs || [];
+    state.folders = data.folders || [];
     renderRunList();
   } catch (e) {
     // polling errors are transient; don't spam the user
     console.warn('refreshRuns failed', e);
+  }
+}
+
+/* --------------------------------------------------------------- folders */
+function closeItemMenu() {
+  const menu = $('itemMenu');
+  if (!menu || menu.hidden) return;
+  menu.hidden = true;
+  menu.innerHTML = '';
+  delete menu.dataset.runId;
+  delete menu.dataset.folderId;
+}
+
+function positionItemMenu(menu, anchor) {
+  menu.hidden = false;
+  const rect = anchor.getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  const margin = 8;
+  let left = rect.right - menuRect.width;
+  left = Math.max(margin, Math.min(left, window.innerWidth - menuRect.width - margin));
+  let top = rect.bottom + 4;
+  if (top + menuRect.height > window.innerHeight - margin) {
+    top = rect.top - menuRect.height - 4;
+  }
+  top = Math.max(margin, Math.min(top, window.innerHeight - menuRect.height - margin));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+function openRunMenu(anchor, runId) {
+  const run = state.runs.find((r) => r.id === runId);
+  if (!run) return;
+  const menu = $('itemMenu');
+  const currentFolder = run.folder_id || '';
+  const items = ['<div class="menu-label">移动到</div>'];
+  items.push(`<button type="button" class="menu-item${currentFolder ? '' : ' checked'}" data-move-run="${escapeHtml(run.id)}" data-folder-id="" role="menuitem"><span class="menu-check">${currentFolder ? '' : '✓'}</span>未分类</button>`);
+  for (const folder of state.folders) {
+    const checked = currentFolder === folder.id;
+    items.push(`<button type="button" class="menu-item${checked ? ' checked' : ''}" data-move-run="${escapeHtml(run.id)}" data-folder-id="${escapeHtml(folder.id)}" role="menuitem"><span class="menu-check">${checked ? '✓' : ''}</span>${escapeHtml(folder.name)}</button>`);
+  }
+  if (!state.folders.length) {
+    items.push('<div class="menu-note">还没有文件夹，点上方“＋ 文件夹”新建。</div>');
+  }
+  items.push('<div class="menu-sep"></div>');
+  if (isActive(run.status)) {
+    items.push('<div class="menu-note">任务进行中，暂停或取消后才能删除。</div>');
+  } else {
+    items.push(`<button type="button" class="menu-item danger" data-delete-run="${escapeHtml(run.id)}" role="menuitem">删除论文</button>`);
+  }
+  menu.dataset.runId = run.id;
+  delete menu.dataset.folderId;
+  menu.innerHTML = items.join('');
+  positionItemMenu(menu, anchor);
+}
+
+function openFolderMenu(anchor, folderId) {
+  const folder = state.folders.find((f) => f.id === folderId);
+  if (!folder) return;
+  const menu = $('itemMenu');
+  menu.dataset.folderId = folderId;
+  delete menu.dataset.runId;
+  menu.innerHTML = `<button type="button" class="menu-item" data-folder-action="rename" role="menuitem">重命名文件夹</button>
+    <button type="button" class="menu-item danger" data-folder-action="delete" role="menuitem">删除文件夹</button>`;
+  positionItemMenu(menu, anchor);
+}
+
+async function createFolder() {
+  const name = window.prompt('新建文件夹\n请输入文件夹名称（不超过 40 个字）：');
+  if (name === null) return;
+  try {
+    await api('/api/folders', { method: 'POST', body: { name } });
+    await refreshRuns();
+    toast('文件夹已创建');
+  } catch (e) {
+    toast('创建文件夹失败：' + e.message, 'error');
+  }
+}
+
+async function renameFolder(folderId) {
+  const folder = state.folders.find((f) => f.id === folderId);
+  if (!folder) return;
+  const name = window.prompt('重命名文件夹', folder.name);
+  if (name === null || name.trim() === folder.name) return;
+  try {
+    await api(`/api/folders/${enc(folderId)}`, { method: 'PATCH', body: { name } });
+    await refreshRuns();
+    toast('文件夹已重命名');
+  } catch (e) {
+    toast('重命名失败：' + e.message, 'error');
+  }
+}
+
+async function deleteFolder(folderId) {
+  const folder = state.folders.find((f) => f.id === folderId);
+  if (!folder) return;
+  if (!window.confirm(`删除文件夹「${folder.name}」？\n\n其中的论文会移到“未分类”，不会被删除。`)) return;
+  try {
+    await api(`/api/folders/${enc(folderId)}`, { method: 'DELETE' });
+    state.collapsedFolders.delete(folderId);
+    persistCollapsedFolders();
+    await refreshRuns();
+    toast('文件夹已删除，论文已移到未分类');
+  } catch (e) {
+    toast('删除文件夹失败：' + e.message, 'error');
+  }
+}
+
+async function moveRunToFolder(runId, folderId) {
+  closeItemMenu();
+  try {
+    const res = await api(`/api/runs/${enc(runId)}/folder`, {
+      method: 'POST',
+      body: { folder_id: folderId || null },
+    });
+    if (state.currentId === runId && state.job && res.job) state.job = res.job;
+    if (folderId) {
+      state.collapsedFolders.delete(folderId);
+      persistCollapsedFolders();
+    }
+    await refreshRuns();
+    const folder = folderId ? state.folders.find((f) => f.id === folderId) : null;
+    toast(folder ? `已移到「${folder.name}」` : '已移到未分类');
+  } catch (e) {
+    toast('移动失败：' + e.message, 'error');
+  }
+}
+
+function clearCurrentSelection() {
+  clearTimeout(state.renderTimer);
+  clearTimeout(state.saveTimer);
+  state.renderSeq += 1;
+  state.saveSeq += 1;
+  state.currentId = null;
+  state.job = null;
+  state.markdown = '';
+  state.meta = null;
+  state.renderWarnings = [];
+  state.dirty = false;
+  $('jobView').hidden = true;
+  $('emptyState').hidden = false;
+  $('jobError').hidden = true;
+  $('jobNotice').hidden = true;
+  $('jobWarnings').hidden = true;
+  $('editor').value = '';
+  renderRunList();
+}
+
+async function deleteRun(runId) {
+  closeItemMenu();
+  const run = state.runs.find((r) => r.id === runId);
+  if (!run) return;
+  if (isActive(run.status)) {
+    toast('任务进行中，请先暂停或取消', 'error');
+    return;
+  }
+  const title = run.title || run.filename || '未命名';
+  const ok = window.confirm(
+    `删除论文「${title}」？\n\n会同时删除本地保存的 PDF、图片、稿件和生成记录，无法恢复。`,
+  );
+  if (!ok) return;
+  const wasCurrent = state.currentId === runId;
+  try {
+    await api(`/api/runs/${enc(runId)}`, { method: 'DELETE' });
+    await refreshRuns();
+    if (wasCurrent) {
+      clearCurrentSelection();
+      if (state.runs.length) await selectRun(state.runs[0].id);
+    }
+    stopPollingIfIdle();
+    toast('论文已删除');
+  } catch (e) {
+    toast('删除失败：' + e.message, 'error');
+    await refreshRuns();
   }
 }
 
@@ -234,13 +463,18 @@ function updateChrome() {
   $('jobView').hidden = false;
 
   $('jobFilename').textContent = job.filename || '';
-  $('jobTitle').textContent = job.title || (job.status === 'done' ? '（未命名文章）' : '正在生成…');
+  const titleFallback = job.status === 'done'
+    ? '（未命名文章）'
+    : (['failed', 'paused', 'canceled'].includes(job.status) ? '（尚未生成文章）' : '正在生成…');
+  $('jobTitle').textContent = job.title || titleFallback;
   const chip = $('jobStatus');
   chip.textContent = statusLabel(job.status);
   chip.className = 'status-chip status-' + (job.status || '');
   $('jobDuration').textContent = job.duration_s != null ? `用时 ${fmtDuration(job.duration_s)}` : '';
 
   const active = isActive(job.status);
+  const paused = job.status === 'paused';
+  const canceled = job.status === 'canceled';
   $('jobProgress').hidden = !active;
   if (active) {
     const pct = Math.max(0, Math.min(100, Number(job.progress) || 0));
@@ -256,11 +490,33 @@ function updateChrome() {
     $('jobError').innerHTML = '<strong>生成失败</strong>' + escapeHtml(job.error || '未知错误');
   }
 
+  $('pauseBtn').hidden = !active;
+  $('pauseBtn').disabled = !active || !!job.pause_requested || !!job.cancel_requested;
+  $('pauseBtn').textContent = job.pause_requested ? '正在暂停…' : '暂停';
+  $('resumeBtn').hidden = !paused;
+  $('resumeBtn').disabled = false;
+  $('cancelTaskBtn').hidden = !(active || paused);
+  $('cancelTaskBtn').disabled = !!job.cancel_requested;
+  $('cancelTaskBtn').textContent = job.cancel_requested ? '正在取消…' : '取消任务';
+
+  let notice = '';
+  if (paused) {
+    notice = '任务已暂停。点击“继续”后，会重新解析 PDF，并重新请求模型生成（暂停前未完成的生成不会保留）。';
+  } else if (canceled) {
+    notice = '任务已取消。可以点击“重新生成”，或在上方论文目录中删除这篇论文。';
+  } else if (active && job.cancel_requested) {
+    notice = '正在取消：等待当前步骤停止…';
+  } else if (active && job.pause_requested) {
+    notice = '正在暂停：等待当前步骤停止…';
+  }
+  $('jobNotice').hidden = !notice;
+  $('jobNotice').textContent = notice;
+
   const done = job.status === 'done';
   $('copyWechatBtn').hidden = !done;
   $('downloadHtmlBtn').hidden = !done;
   $('downloadImagesBtn').hidden = !done;
-  $('regenBtn').hidden = !(done || failed);
+  $('regenBtn').hidden = !(done || failed || canceled);
   $('regenBtn').disabled = false;
   $('workspace').hidden = !done;
   updateWarnings();
@@ -512,6 +768,48 @@ async function regenerate() {
     toast('已提交重新生成');
   } catch (e) {
     toast('重新生成失败：' + e.message, 'error');
+  }
+}
+
+async function taskAction(action) {
+  if (!state.currentId || !state.job) return;
+  const job = state.job;
+  if (action === 'pause') {
+    if (!isActive(job.status) || job.pause_requested || job.cancel_requested) return;
+    if (job.status !== 'queued') {
+      const ok = window.confirm('暂停会中止当前正在进行的步骤；点击“继续”后会重新解析 PDF，并重新请求模型生成。\n\n是否暂停？');
+      if (!ok) return;
+    }
+  } else if (action === 'resume') {
+    if (job.status !== 'paused') return;
+  } else if (action === 'cancel') {
+    if (!(isActive(job.status) || job.status === 'paused') || job.cancel_requested) return;
+    const ok = window.confirm('取消当前任务？\n\n已保存的本地解析结果会保留；已取消的任务可以重新生成或删除。');
+    if (!ok) return;
+  } else {
+    return;
+  }
+  const id = state.currentId;
+  try {
+    const res = await api(`/api/runs/${enc(id)}/${action}`, { method: 'POST', body: {} });
+    if (state.currentId === id && res.job) {
+      state.job = res.job;
+      updateChrome();
+    }
+    await refreshRuns();
+    if (action === 'resume') {
+      ensurePolling();
+      toast('已继续，排队中…');
+    } else if (state.job && !isActive(state.job.status)) {
+      stopPollingIfIdle();
+      toast(action === 'pause' ? '已暂停' : '已取消');
+    } else {
+      ensurePolling();
+      toast(action === 'pause' ? '正在暂停…' : '正在取消…');
+    }
+  } catch (e) {
+    toast('操作失败：' + e.message, 'error');
+    await refreshRuns();
   }
 }
 
@@ -965,6 +1263,7 @@ function bindEvents() {
 
   // upload buttons / dropzone
   $('newRunBtn').addEventListener('click', () => $('fileInput').click());
+  $('newFolderBtn').addEventListener('click', createFolder);
   $('pickFileBtn').addEventListener('click', (e) => { e.stopPropagation(); $('fileInput').click(); });
   $('dropzone').addEventListener('click', () => $('fileInput').click());
   $('dropzone').addEventListener('keydown', (e) => {
@@ -1000,9 +1299,68 @@ function bindEvents() {
 
   // run list (delegated)
   $('runList').addEventListener('click', (e) => {
+    const more = e.target.closest('[data-run-menu]');
+    if (more) {
+      e.stopPropagation();
+      openRunMenu(more, more.dataset.runMenu);
+      return;
+    }
+    const folderMore = e.target.closest('[data-folder-menu]');
+    if (folderMore) {
+      e.stopPropagation();
+      openFolderMenu(folderMore, folderMore.dataset.folderMenu);
+      return;
+    }
+    const toggle = e.target.closest('[data-folder-toggle]');
+    if (toggle) {
+      const key = toggle.dataset.folderToggle;
+      if (state.collapsedFolders.has(key)) state.collapsedFolders.delete(key);
+      else state.collapsedFolders.add(key);
+      persistCollapsedFolders();
+      renderRunList();
+      return;
+    }
     const item = e.target.closest('.run-item');
     if (item && item.dataset.runId) selectRun(item.dataset.runId);
   });
+  $('runList').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const item = e.target;
+    if (!item.classList || !item.classList.contains('run-item')) return;
+    e.preventDefault();
+    selectRun(item.dataset.runId);
+  });
+  $('runList').addEventListener('scroll', closeItemMenu, { passive: true });
+
+  // item popover menu
+  $('itemMenu').addEventListener('click', (e) => {
+    const menu = $('itemMenu');
+    const moveBtn = e.target.closest('[data-move-run]');
+    if (moveBtn) {
+      moveRunToFolder(moveBtn.dataset.moveRun, moveBtn.dataset.folderId || null);
+      return;
+    }
+    const deleteBtn = e.target.closest('[data-delete-run]');
+    if (deleteBtn) {
+      deleteRun(deleteBtn.dataset.deleteRun);
+      return;
+    }
+    const folderAction = e.target.closest('[data-folder-action]');
+    if (folderAction) {
+      const folderId = menu.dataset.folderId;
+      const action = folderAction.dataset.folderAction;
+      closeItemMenu();
+      if (!folderId) return;
+      if (action === 'rename') renameFolder(folderId);
+      else if (action === 'delete') deleteFolder(folderId);
+    }
+  });
+  document.addEventListener('click', (e) => {
+    if (e.target.closest('#itemMenu')) return;
+    if (e.target.closest('[data-run-menu]') || e.target.closest('[data-folder-menu]')) return;
+    closeItemMenu();
+  });
+  window.addEventListener('resize', closeItemMenu);
 
   // editor
   $('editor').addEventListener('input', () => {
@@ -1012,6 +1370,9 @@ function bindEvents() {
   });
 
   // job actions
+  $('pauseBtn').addEventListener('click', () => taskAction('pause'));
+  $('resumeBtn').addEventListener('click', () => taskAction('resume'));
+  $('cancelTaskBtn').addEventListener('click', () => taskAction('cancel'));
   $('copyWechatBtn').addEventListener('click', copyToWechat);
   $('downloadHtmlBtn').addEventListener('click', downloadHtml);
   $('regenBtn').addEventListener('click', regenerate);
@@ -1105,6 +1466,7 @@ function bindEvents() {
   $('fallbackSelectBtn').addEventListener('click', selectFallback);
   window.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    closeItemMenu();
     if (!$('cropModal').hidden) closeCrop();
     if (!$('fallbackModal').hidden) {
       $('fallbackModal').hidden = true;
@@ -1128,6 +1490,7 @@ function bindEvents() {
 
 /* ------------------------------------------------------------------- init */
 async function init() {
+  state.collapsedFolders = readCollapsedFolders();
   bindEvents();
   if (location.hash === '#settings') setView('settings');
   await refreshHealth();

@@ -107,6 +107,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._dispatch("POST")
 
+    def do_PATCH(self):
+        self._dispatch("PATCH")
+
+    def do_DELETE(self):
+        self._dispatch("DELETE")
+
     def _dispatch(self, method: str):
         try:
             parsed = urllib.parse.urlparse(self.path)
@@ -119,8 +125,8 @@ class Handler(BaseHTTPRequestHandler):
             self._error(exc.status, exc.message)
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except KeyError:
-            self._error(404, "任务不存在")
+        except KeyError as exc:
+            self._error(404, str(exc.args[0]) if exc.args else "任务不存在")
         except ValueError as exc:
             self._error(400, str(exc))
         except Exception as exc:  # keep the UI informed, never crash the server
@@ -183,7 +189,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/runs":
             if method == "GET":
-                self._json({"runs": self.manager.list_jobs()})
+                self._json({
+                    "runs": self.manager.list_jobs(),
+                    "folders": self.manager.list_folders(),
+                })
                 return
             if method == "POST":
                 filename = urllib.parse.unquote(self.headers.get("X-Filename") or "") or "论文.pdf"
@@ -192,6 +201,29 @@ class Handler(BaseHTTPRequestHandler):
                 data = self._read_body(MAX_UPLOAD)
                 job = self.manager.create_run_from_bytes(data, filename)
                 self._json({"id": job["id"]}, 201)
+                return
+
+        if path == "/api/folders":
+            if method == "GET":
+                self._json({"folders": self.manager.list_folders()})
+                return
+            if method == "POST":
+                data = self._json_body()
+                folder = self.manager.create_folder(data.get("name"))
+                self._json({"folder": folder, "folders": self.manager.list_folders()}, 201)
+                return
+
+        fm = re.match(r"^/api/folders/([^/]+)$", path)
+        if fm:
+            folder_id = urllib.parse.unquote(fm.group(1))
+            if method == "PATCH":
+                data = self._json_body()
+                folder = self.manager.rename_folder(folder_id, data.get("name"))
+                self._json({"folder": folder, "folders": self.manager.list_folders()})
+                return
+            if method == "DELETE":
+                self.manager.delete_folder(folder_id)
+                self._json({"ok": True, "folders": self.manager.list_folders()})
                 return
 
         if path == "/api/settings":
@@ -251,6 +283,28 @@ class Handler(BaseHTTPRequestHandler):
         if rest == "" and method == "GET":
             job = self.manager.get(job_id)
             self._json({"job": job, "markdown": self.manager.get_markdown(job_id)})
+            return
+
+        if rest == "" and method == "DELETE":
+            self.manager.delete_job(job_id)
+            self._json({"ok": True})
+            return
+
+        if rest in ("pause", "resume", "cancel") and method == "POST":
+            self._read_body(MAX_JSON)
+            if rest == "pause":
+                job = self.manager.pause_job(job_id)
+            elif rest == "resume":
+                job = self.manager.resume_job(job_id)
+            else:
+                job = self.manager.cancel_job(job_id)
+            self._json({"job": job})
+            return
+
+        if rest == "folder" and method == "POST":
+            data = self._json_body()
+            job = self.manager.move_job(job_id, data.get("folder_id"))
+            self._json({"ok": True, "job": job})
             return
 
         if rest == "markdown" and method == "POST":
