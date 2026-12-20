@@ -25,7 +25,9 @@ def main() -> int:
 
     root = Path(__file__).resolve().parent.parent
     app_py = root / "app.py"
-    icon = root / "assets" / "paperread.ico"
+    icon = root / "assets" / "paperread-logo.ico"
+    if not icon.is_file():
+        icon = root / "assets" / "paperread.ico"
     if not app_py.is_file():
         print(f"app.py was not found: {app_py}")
         return 1
@@ -79,7 +81,7 @@ if (-not (Test-Path -LiteralPath $linkPath)) {{ throw 'shortcut file was not wri
     if target == interpreter:
         print("Note: pythonw.exe was not found; the shortcut may open a console window.")
     if not icon.is_file():
-        print("Note: assets/paperread.ico was not found; the default icon was used.")
+        print("Note: PaperRead icon files were not found; the default Python icon was used.")
     print("Double-click PaperRead on the Desktop to start.")
     return 0
 

@@ -1656,7 +1656,7 @@ function bindEvents() {
       await api('/api/shutdown', { method: 'POST', body: {} });
       clearInterval(state.pollTimer);
       state.pollTimer = null;
-      document.body.innerHTML = '<div class="shutdown-screen"><div class="brand-mark">P</div><h1>PaperRead 已停止</h1><p>可以关闭这个页面；需要时再双击桌面的 PaperRead 图标。</p></div>';
+      document.body.innerHTML = '<div class="shutdown-screen"><img class="brand-logo" src="/assets/logo.svg" width="46" height="46" alt="" aria-hidden="true" /><h1>PaperRead 已停止</h1><p>可以关闭这个页面；需要时再双击桌面的 PaperRead 图标。</p></div>';
     } catch (e) {
       btn.disabled = false;
       $('shutdownState').textContent = e.message;

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/paperread-256.png" width="96" alt="PaperRead logo" />
+</p>
+
 # PaperRead · 论文推文工作台
 
 把科研论文 PDF 变成可直接粘贴到微信公众号的推文。
@@ -29,7 +33,7 @@ PaperRead/
 ├── .env.example
 ├── .gitignore / .gitattributes
 ├── LICENSE
-├── assets/                 # 应用图标
+├── assets/                 # 应用图标与 Logo
 ├── paperread/
 │   ├── config.py           # 配置
 │   ├── deepseek.py         # DeepSeek 调用
