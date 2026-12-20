@@ -112,7 +112,18 @@ class TestRender(unittest.TestCase):
         # figure 2 is not referenced; figure 1 exists
         res2 = self._render(mode="copy", nums=())
         self.assertNotIn("<img", res2["html"])
+        # A missing image must still leave its caption at the marker position.
+        self.assertIn("图1 | 第一个结果的图", res2["html"])
         self.assertTrue(any("图1" in w for w in res2["warnings"]))
+
+    def test_missing_image_keeps_caption_in_preview_and_copy(self):
+        preview = self._render(mode="preview", nums=())
+        self.assertNotIn("<img", preview["html"])
+        self.assertIn("图1 | 第一个结果的图", preview["html"])
+        copy = self._render(mode="copy", nums=())
+        self.assertNotIn("<img", copy["html"])
+        self.assertIn("图1 | 第一个结果的图", copy["html"])
+        self.assertTrue(any("保留图注" in w for w in copy["warnings"]))
 
     def test_plain_text(self):
         text = render.plain_text_from_markdown(SAMPLE)

@@ -91,9 +91,10 @@ def _figure_html(number: int, caption: str, img_src, mode: str, warnings: list[s
         f"{html.escape(caption_line, quote=False)}</span></p>"
     )
     if not img_src:
-        warnings.append(f"图{number} 没有可用的图片：复制时会跳过它，请在图片栏替换或重新裁剪。")
+        warnings.append(f"图{number} 没有可用的图片：已在原位置保留图注，请在图片栏替换或重新裁剪。")
         if mode == "copy":
-            return ""
+            # Even without an image, keep the caption at the marker position.
+            return caption_html
         placeholder = (
             '<section style="text-align: center; margin-bottom: 8px; padding: 26px 14px; '
             'border: 1px dashed #d8b4a6; border-radius: 8px; color: #9b5c42; '
