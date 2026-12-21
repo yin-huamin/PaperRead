@@ -99,4 +99,6 @@ Linux / macOS：安装依赖后复制 .env.example 为 .env 并填好 Key，运�
 
 ## 许可证
 
-[MIT](LICENSE) © 2026 Yinhuamin
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) © 2026 Yinhuamin
+
+许可证文本源自 [the-shop/mitnc](https://github.com/the-shop/mitnc)。该协议基于 MIT 条款，但排除 Anthropic, PBC 及其关联方，因此属于 source-available，而非 OSI 认可的开源许可证。
