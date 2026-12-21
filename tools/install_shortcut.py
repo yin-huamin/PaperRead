@@ -25,7 +25,7 @@ def main() -> int:
 
     root = Path(__file__).resolve().parent.parent
     app_py = root / "app.py"
-    icon = root / "assets" / "paperread-logo.ico"
+    icon = root / "assets" / "paperread-icon.ico"
     if not icon.is_file():
         icon = root / "assets" / "paperread.ico"
     if not app_py.is_file():

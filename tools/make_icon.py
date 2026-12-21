@@ -3,7 +3,7 @@
 Run from anywhere:  python tools/make_icon.py
 
 Outputs:
-  assets/paperread-logo.ico  (primary shortcut icon)
+  assets/paperread-icon.ico  (primary shortcut icon)
   assets/paperread.ico       (compatibility alias for older shortcuts)
   assets/paperread-512.png   (large preview)
   assets/paperread-256.png   (preview / docs)
@@ -184,11 +184,14 @@ def main() -> None:
 
     # Same artwork under two names: the new name busts Windows icon caches,
     # while the old name keeps any pre-existing shortcuts looking current.
-    for ico_name in ("paperread-logo.ico", "paperread.ico"):
+    # Use uncompressed BMP frames: Explorer's desktop icon path is stricter
+    # about PNG-compressed frames than the Win32 icon-extraction APIs.
+    for ico_name in ("paperread-icon.ico", "paperread.ico"):
         png256.save(
             ASSETS / ico_name,
             format="ICO",
             sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)],
+            bitmap_format="bmp",
         )
 
     svg = _logo_svg()
@@ -197,7 +200,7 @@ def main() -> None:
     (WEB / "favicon.svg").write_text(svg, encoding="utf-8")
 
     for name in (
-        "paperread-logo.ico", "paperread.ico", "paperread-512.png",
+        "paperread-icon.ico", "paperread.ico", "paperread-512.png",
         "paperread-256.png", "paperread-logo.svg",
     ):
         print("wrote", ASSETS / name)
